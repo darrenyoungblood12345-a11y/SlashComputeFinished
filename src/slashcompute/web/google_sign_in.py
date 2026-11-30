@@ -30,7 +30,6 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 CALLBACK_PATH = "/api/auth/google/callback"
 # How long the browser has to come back.
 PENDING_TTL_S = 600.0
-MAX_PENDING = 32
 
 
 class SignInError(Exception):
@@ -45,6 +44,7 @@ class Pending:
     verifier: str       # PKCE: proves to Google that the code is being redeemed by who asked
     client_id: str
     expires: float
+    attempt: int = 0    # which sign-in of this shell it is: only the latest may sign the app in
 
 
 def pkce_challenge(verifier: str) -> str:
@@ -58,23 +58,26 @@ def redirect_uri(port: int) -> str:
 
 
 class SignIns:
-    """The sign-ins in flight and how the last one ended. Each is redeemed at most once."""
+    """The one sign-in this shell is waiting for, and how the last one ended.
+
+    Only the latest attempt counts. Starting another, signing out or pointing the app at a
+    different pool ends the one before it, including one whose browser has already come back
+    and whose session the pool is still issuing: a late callback used to sign the app back in
+    after the user had signed out."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending: dict[str, Pending] = {}
+        self._attempt = 0
+        self._pending: Optional[tuple[str, Pending]] = None     # (state, sign-in) not yet redeemed
         self._outcome: dict = {"state": "idle", "message": ""}
 
     def begin(self, pool: str, nonce: str, client_id: str, port: int) -> str:
-        """Record a new sign-in and return the consent page to open for it."""
+        """Record a new sign-in, in place of any before it, and return the consent page to open."""
         state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
-        t = time.time()
         with self._lock:
-            for old in [k for k, p in self._pending.items() if p.expires < t]:
-                del self._pending[old]
-            while len(self._pending) >= MAX_PENDING:
-                del self._pending[next(iter(self._pending))]
-            self._pending[state] = Pending(pool, verifier, client_id, t + PENDING_TTL_S)
+            self._attempt += 1
+            self._pending = (state, Pending(pool, verifier, client_id, time.time() + PENDING_TTL_S,
+                                            self._attempt))
             self._outcome = {"state": "waiting", "message": ""}
         return CONSENT_URL + "?" + urlencode({
             "client_id": client_id,
@@ -89,13 +92,32 @@ class SignIns:
         })
 
     def take(self, state: str) -> Optional[Pending]:
+        """The sign-in the browser came back for, once, if it is still the one being waited for."""
         with self._lock:
-            pending = self._pending.pop(state, None) if state else None
-        return pending if pending is not None and pending.expires >= time.time() else None
+            if not state or self._pending is None or self._pending[0] != state:
+                return None
+            pending, self._pending = self._pending[1], None
+        return pending if pending.expires >= time.time() else None
 
-    def finish(self, ok: bool, message: str = "") -> None:
+    def current(self, pending: Pending) -> bool:
+        """Is ``pending`` still the sign-in the user is waiting for?"""
         with self._lock:
-            self._outcome = {"state": "done" if ok else "failed", "message": message}
+            return pending.attempt == self._attempt
+
+    def cancel(self) -> None:
+        """The user signed out or the app left the pool: nothing started before now may sign in."""
+        with self._lock:
+            self._attempt += 1
+            self._pending = None
+            if self._outcome["state"] == "waiting":
+                self._outcome = {"state": "idle", "message": ""}
+
+    def finish(self, pending: Optional[Pending], ok: bool, message: str = "") -> None:
+        """Record how ``pending`` ended (None: the attempt just begun), unless it was superseded:
+        the window is then showing a newer attempt, or none."""
+        with self._lock:
+            if pending is None or pending.attempt == self._attempt:
+                self._outcome = {"state": "done" if ok else "failed", "message": message}
 
     def outcome(self) -> dict:
         with self._lock:

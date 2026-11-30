@@ -11,10 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlmodel import select
 
 from accounts import GOOGLE_CLIENT_ID, fake_google, id_token
 from slashcompute.common.config import EngineConfig
 from slashcompute.coordinator.app import create_app
+from slashcompute.coordinator.db import SessionRow
 from slashcompute.launcher.controller import Launcher, LauncherSettings, stateless_http
 from slashcompute.web.google_sign_in import (
     CONSENT_URL, TOKEN_URL, SignIns, pkce_challenge, redirect_uri, result_page,
@@ -161,11 +163,88 @@ def test_a_code_from_another_sign_in_does_not_pass(app):
     c, launcher, _, google, opened = app
     c.post("/api/auth/google/start")
     c.post("/api/auth/google/start")
-    mine, other = (google.consent(url, code) for url, code in zip(opened, ("code-a", "code-b")))
+    other, mine = (google.consent(url, code) for url, code in zip(opened, ("code-a", "code-b")))
     r = c.get(CALLBACK, params={"state": mine["state"], "code": other["code"]})
     assert r.status_code == 502 and "Google refused" in r.text
     assert launcher.load_settings().session_token == ""
     assert c.get("/api/auth/google/status").json()["state"] == "failed"
+
+
+def test_starting_again_ends_the_sign_in_before_it(app):
+    """Two browser tabs, one per press of the button: only the latest can sign the app in."""
+    c, launcher, core, google, opened = app
+    c.post("/api/auth/google/start")
+    c.post("/api/auth/google/start")
+    first, second = (google.consent(url, code) for url, code in zip(opened, ("code-a", "code-b")))
+    assert c.get(CALLBACK, params=first).status_code == 400
+    assert launcher.load_settings().session_token == ""
+    assert c.get("/api/auth/google/status").json()["state"] == "waiting"   # the second is still out
+    assert c.get(CALLBACK, params=second).status_code == 200
+    assert launcher.load_settings().session_token != ""
+    assert _sessions(core) == 1
+
+
+def _sessions(core) -> int:
+    with core.db.session() as s:
+        return len(s.exec(select(SessionRow)).all())
+
+
+def _while_the_pool_answers(launcher, act):
+    """Run ``act`` once, at the moment the shell's sign-in has reached the pool and the session
+    is issued but the shell has not stored it yet."""
+    http = launcher._http
+    real, done = http.post, []
+
+    def post(url, **kw):
+        r = real(url, **kw)
+        if url.endswith("/auth/google") and not done:
+            done.append(True)
+            act()
+        return r
+
+    http.post = post
+
+
+def test_a_sign_in_that_lands_after_signing_out_does_not_sign_back_in(app):
+    """The browser was already on its way back when the user signed out. Its session used to be
+    stored when it arrived: the app was signed in again, and its agents earned for that account."""
+    c, launcher, core, google, opened = app
+    c.post("/api/auth/google/start")
+    back = google.consent(opened[0])
+    _while_the_pool_answers(launcher, lambda: c.post("/api/settings", json={"session_token": ""}))
+    r = c.get(CALLBACK, params=back)
+    assert r.status_code == 409 and "cancelled" in r.text
+    assert launcher.load_settings().session_token == ""
+    assert _sessions(core) == 0                              # and the session it got was ended
+    assert c.get("/api/auth/google/status").json()["state"] == "idle"
+
+
+def test_a_sign_in_overtaken_by_a_newer_one_is_dropped(app):
+    c, launcher, core, google, opened = app
+    c.post("/api/auth/google/start")
+    back = google.consent(opened[0])
+    _while_the_pool_answers(launcher, lambda: c.post("/api/auth/google/start"))
+    assert c.get(CALLBACK, params=back).status_code == 409
+    assert launcher.load_settings().session_token == ""
+    assert _sessions(core) == 0
+    assert c.get("/api/auth/google/status").json()["state"] == "waiting"   # the newer one's
+
+
+def test_signing_out_ends_a_sign_in_still_in_the_browser(app):
+    c, launcher, _, google, opened = app
+    c.post("/api/auth/google/start")
+    back = google.consent(opened[0])
+    c.post("/api/settings", json={"session_token": ""})
+    assert c.get(CALLBACK, params=back).status_code == 400
+    assert launcher.load_settings().session_token == ""
+
+
+def test_saving_another_setting_leaves_a_sign_in_alone(app):
+    c, launcher, _, google, opened = app
+    c.post("/api/auth/google/start")
+    c.post("/api/settings", json={"gpu_percent": 40, "mode": "join", "url": POOL})
+    assert c.get(CALLBACK, params=google.consent(opened[0])).status_code == 200
+    assert launcher.load_settings().session_token != ""
 
 
 def test_declining_at_google_is_reported_and_signs_nobody_in(app):
@@ -195,8 +274,19 @@ def test_a_session_for_a_pool_the_app_has_left_is_not_kept(app):
     c, launcher, _, google, opened = app
     c.post("/api/auth/google/start")
     c.post("/api/settings", json={"mode": "join", "url": "10.0.0.2"})    # Connect moved on meanwhile
-    assert c.get(CALLBACK, params=google.consent(opened[0])).status_code == 200
+    assert c.get(CALLBACK, params=google.consent(opened[0])).status_code == 400
     assert launcher.load_settings().session_token == ""
+
+
+def test_a_session_issued_while_the_app_moved_to_another_pool_is_not_kept(app):
+    c, launcher, core, google, opened = app
+    c.post("/api/auth/google/start")
+    back = google.consent(opened[0])
+    _while_the_pool_answers(launcher, lambda: c.post(
+        "/api/settings", json={"mode": "join", "url": "10.0.0.2"}))
+    assert c.get(CALLBACK, params=back).status_code == 409
+    assert launcher.load_settings().session_token == ""
+    assert _sessions(core) == 0
 
 
 def test_sign_in_cannot_start_without_a_browser_or_a_client_id(app, monkeypatch, tmp_path):
@@ -228,16 +318,21 @@ def test_the_callback_is_refused_from_another_site(app):
     assert r.status_code == 403
 
 
-def test_pending_sign_ins_are_bounded_and_single_use():
+def test_only_the_latest_sign_in_is_pending_and_it_is_single_use():
     sign_ins = SignIns()
     states = []
     for i in range(40):
         url = sign_ins.begin(POOL, f"nonce-{i}", GOOGLE_CLIENT_ID, 8766)
         states.append(parse_qs(urlsplit(url).query)["state"][0])
-    assert sign_ins.take(states[0]) is None                  # pushed out by newer ones
-    assert sign_ins.take(states[-1]).pool == POOL
+    assert sign_ins.take(states[0]) is None                  # replaced by newer ones
+    latest = sign_ins.take(states[-1])
+    assert latest.pool == POOL and sign_ins.current(latest)
     assert sign_ins.take(states[-1]) is None
     assert sign_ins.take("") is None
+    sign_ins.cancel()
+    assert not sign_ins.current(latest)
+    sign_ins.finish(latest, True)                            # too late to count
+    assert sign_ins.outcome()["state"] == "idle"
 
 
 def test_the_result_page_escapes_what_it_is_told():

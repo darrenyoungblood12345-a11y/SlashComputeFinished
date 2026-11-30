@@ -33,7 +33,9 @@ from slashcompute.launcher.controller import (
     SettingsEdit, supports_inference,
 )
 from slashcompute.launcher.dashboard import POOL_LISTS, PoolData, fresh_pool, overview
-from slashcompute.web.google_sign_in import SignInError, SignIns, exchange_code, result_page
+from slashcompute.web.google_sign_in import (
+    Pending, SignInError, SignIns, exchange_code, result_page,
+)
 
 STATIC = Path(__file__).resolve().parent / "static"
 SHELL_HOST = os.environ.get("SLASHCOMPUTE_SHELL_HOST", "127.0.0.1")
@@ -322,15 +324,34 @@ def create_shell(launcher: Optional[Launcher] = None,
             raise HTTPException(503, NO_COORDINATOR)
         return base.rstrip("/")
 
-    def remember_session(url: str, token: str) -> None:
+    def remember_session(url: str, token: str, attempt: Optional[Pending] = None) -> bool:
         """Keep a session the pool at `url` just issued, before the window gets the reply, and rebind
         what runs here to it: the next poll is then already signed in (it used to flicker to Sign in
         until the window had saved the token itself), the agent and LLM node earn for the account
         from now on without the window posting the token back, and sign-out revokes this token.
-        A Connect that moved on meanwhile is left alone. Runs off the event loop (to_thread)."""
-        s = launch.update_settings(edit=lambda s: launch.with_session(s, token) if launch.proxy_url(s) == url else s)
-        if launch.session_for(s, url) == token:
+        A Connect that moved on meanwhile is left alone, and so is a browser sign-in (`attempt`)
+        that is no longer the one the user is waiting for: that is decided under the settings lock,
+        where a sign-out cancels it, so the two cannot cross. False when the session was not kept.
+        Runs off the event loop (to_thread)."""
+        kept = False
+
+        def edit(s: LauncherSettings) -> LauncherSettings:
+            nonlocal kept
+            kept = launch.proxy_url(s) == url and (attempt is None or sign_ins.current(attempt))
+            return launch.with_session(s, token) if kept else s
+
+        s = launch.update_settings(edit=edit)
+        if kept and launch.session_for(s, url) == token:
             launch.rebind_session()
+        return kept
+
+    def revoke_session(url: str, token: str) -> None:
+        """End a session nothing here will use, at the pool that issued it."""
+        try:
+            launch._http.post(f"{url}/auth/logout", headers={"Authorization": f"Bearer {token}"},
+                              timeout=10.0)
+        except (httpx.HTTPError, ConnectionError, OSError) as e:
+            shell_log(f"could not revoke an unused session at {url}", e)
 
     def forget_session(token: str) -> None:
         """Drop the stored session when it is still `token`, which its pool no longer knows (it expired,
@@ -428,7 +449,7 @@ def create_shell(launcher: Optional[Launcher] = None,
             raise HTTPException(409, "This pool takes sign-ins from a different build of the app.")
         url = sign_ins.begin(base, data["nonce"], client_id, SHELL_PORT)
         if not await asyncio.to_thread(open_browser, url):
-            sign_ins.finish(False, "Could not open your browser.")
+            sign_ins.finish(None, False, "Could not open your browser.")
             raise HTTPException(500, "Could not open your browser to sign in.")
         return {"ok": True}
 
@@ -451,7 +472,7 @@ def create_shell(launcher: Optional[Launcher] = None,
                                "/compute and press Sign in with Google again.", 400)
 
         def failed(message: str, status: int = 400) -> HTMLResponse:
-            sign_ins.finish(False, message)
+            sign_ins.finish(pending, False, message)
             return page(False, f"{message} Go back to /compute and try again.", status)
 
         if error or not code:
@@ -470,8 +491,13 @@ def create_shell(launcher: Optional[Launcher] = None,
         if not token:
             return failed(f"The pool refused the sign-in: {_coord_detail(r)}",
                           r.status_code if r.status_code >= 400 else 502)
-        await asyncio.to_thread(remember_session, pending.pool, token)
-        sign_ins.finish(True)
+        if not await asyncio.to_thread(remember_session, pending.pool, token, pending):
+            # Signed out, started again or moved to another pool while this one was on its way
+            # back: the app stays as the user left it, and the session is not left open.
+            await asyncio.to_thread(revoke_session, pending.pool, token)
+            return page(False, "This sign-in was replaced by a newer one, or cancelled. Go back "
+                               "to /compute.", 409)
+        sign_ins.finish(pending, True)
         return page(True, "You can close this tab and go back to /compute.")
 
     @app.post("/api/chat")
@@ -539,13 +565,19 @@ def create_shell(launcher: Optional[Launcher] = None,
         return {"coordinator_port": launch.cfg.coordinator_port, "data_port": launch.cfg.data_port,
                 "home": shown_home}
 
-    def session_edit(body: dict) -> Optional[SettingsEdit]:
-        """A body's session_token is a sign-in ("" a sign-out): bound, once the body's other changes
-        are in, to the pool the settings then point at. None when the body carries no session."""
-        if "session_token" not in body:
-            return None
-        token = str(body["session_token"] or "")
-        return lambda s: launch.with_session(s, token)
+    def session_edit(body: dict) -> SettingsEdit:
+        """What a settings body changes beyond its plain fields, applied under the settings lock.
+        Its session_token is a sign-in ("" a sign-out): bound, once the body's other changes are in,
+        to the pool the settings then point at. A sign-out, or a change of pool, also ends a browser
+        sign-in that is still on its way back, which would otherwise undo it when it lands."""
+        token = str(body["session_token"] or "") if "session_token" in body else None
+
+        def edit(s: LauncherSettings) -> LauncherSettings:
+            if token == "" or launch.proxy_url(launch.load_settings()) != launch.proxy_url(s):
+                sign_ins.cancel()
+            return s if token is None else launch.with_session(s, token)
+
+        return edit
 
     @app.get("/api/settings")
     def get_settings():
