@@ -6,11 +6,11 @@ import math
 import threading
 
 
-from typing import Optional
+from typing import Callable, Optional
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import select
+from sqlmodel import Session, select
 
 from slashcompute.common.config import WELCOME_FLOPS
 from slashcompute.coordinator.db import (
@@ -259,37 +259,44 @@ class Credits:
             s.commit()
             return hold.flops
 
-    def forfeit_hold(self, job_id: str, epoch: int, node_id: str,
-                     flops: Optional[float] = None) -> float:
+    def forfeit_hold(self, job_id: str, epoch: int, node_id: str, flops: Optional[float] = None,
+                     *, close: Optional[bool] = None,
+                     also: Optional[Callable[[Session], None]] = None) -> float:
         """Take back what a node was held for this epoch (all of it, or ``flops`` of it) and
         return it to the job's reserve. Returns the FLOPs taken back.
 
-        Taking all of it closes the hold, so later steps of that node in the epoch charge nothing.
+        ``close`` (the default when taking all of it) settles the hold as forfeited, so later
+        steps of that node in the epoch charge nothing; without it the node goes on earning from
+        what is left. ``also`` writes in the same transaction: the verdict that costs the node
+        its hold is recorded with the forfeit or not at all, so a crash between the two cannot
+        leave a rejected hold looking payable.
         The job's account is only un-spent here: a caller whose job has already ended settles it
         again to hand the amount to the requester."""
+        if close is None:
+            close = flops is None
         with self._spend_lock, self.db.session() as s:
             hold = s.exec(select(EarningHold).where(
                 EarningHold.job_id == job_id, EarningHold.epoch == epoch,
                 EarningHold.node_id == node_id)).first()
-            if hold is None:
-                if flops is not None:
-                    return 0.0
+            if hold is None and close:
                 # Nothing charged yet: still close the epoch to this node.
                 hold = EarningHold(job_id=job_id, epoch=epoch, node_id=node_id)
-            if hold.status != "held":
-                return 0.0
-            amount = hold.flops if flops is None else max(0.0, min(float(flops), hold.flops))
-            hold.flops -= amount
-            hold.forfeited_flops += amount
-            if flops is None:
-                hold.status, hold.resolved_at = "forfeited", now()
-            s.add(hold)
-            acct = s.get(JobAccount, job_id)
-            if amount and acct is not None:
-                acct.spent_flops = max(0.0, acct.spent_flops - amount)
-                s.add(acct)
-                s.add(CreditTxn(user_id=acct.user_id, kind="consumed", amount=-amount,
-                                job_id=job_id, node_id=node_id, note="unverified work refunded"))
+            amount = 0.0
+            if hold is not None and hold.status == "held":
+                amount = hold.flops if flops is None else max(0.0, min(float(flops), hold.flops))
+                hold.flops -= amount
+                hold.forfeited_flops += amount
+                if close:
+                    hold.status, hold.resolved_at = "forfeited", now()
+                s.add(hold)
+                acct = s.get(JobAccount, job_id)
+                if amount and acct is not None:
+                    acct.spent_flops = max(0.0, acct.spent_flops - amount)
+                    s.add(acct)
+                    s.add(CreditTxn(user_id=acct.user_id, kind="consumed", amount=-amount,
+                                    job_id=job_id, node_id=node_id, note="unverified work refunded"))
+            if also is not None:
+                also(s)
             s.commit()
             return amount
 

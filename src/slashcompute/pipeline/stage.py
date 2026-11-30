@@ -6,10 +6,14 @@ stage *input* is kept per microbatch, never the intermediate activations.
 
 from __future__ import annotations
 
+import logging
+import os
+import shutil
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -20,6 +24,12 @@ from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from slashcompute.pipeline.lora import adapter_weights, filter_layers, load_adapter_weights
 from slashcompute.pipeline.shard import ShardModule
 from slashcompute.transport.serialization import dtype_name, from_numpy, to_numpy
+
+log = logging.getLogger(__name__)
+
+# Steps waiting on disk for the coordinator to have their report (see StageCompute.remember).
+# Beyond this many the oldest give way: an agent cut off for that long has lost its stage anyway.
+MAX_KEPT_STEPS = 64
 
 
 def token_losses(logits: mx.array, targets: mx.array, mask: mx.array) -> mx.array:
@@ -57,14 +67,34 @@ def _to_host(a: mx.array) -> tuple[np.ndarray, str]:
     return np.array(to_numpy(a), copy=True), dtype_name(a)
 
 
+def _write_bundle(path: Path, held: HeldEntry, step: int) -> None:
+    """Write a held step as a bundle file, complete or not at all: the agent may be looking
+    for it. (The temp name keeps the extension: mx.save_safetensors appends one otherwise.)"""
+    tensors = {k: from_numpy(a, name) for k, (a, name) in held.items()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{uuid.uuid4().hex}.{path.name}")
+    try:
+        mx.save_safetensors(str(tmp), tensors, metadata={"step": str(step)})
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class StageCompute:
-    def __init__(self, shard: ShardModule, learning_rate: float, ring_size: int = 8) -> None:
+    def __init__(self, shard: ShardModule, learning_rate: float, ring_size: int = 8,
+                 keep_path: Optional[Callable[[int], Path]] = None) -> None:
         self.shard = shard
         self.optimizer = optim.Adam(learning_rate=learning_rate)
         self.optimizer.init(shard.trainable_parameters())
         self._grads = None
         self.ring: OrderedDict[int, HeldEntry] = OrderedDict()
         self.ring_size = ring_size
+        # Where a step's bundle waits (by step) when it leaves the ring before the coordinator
+        # has had its report. None: such steps are dropped, as a stage outside an agent does.
+        self.keep_path = keep_path
+        self.settled = 0                # the coordinator has had every report up to this step
+        self._kept: OrderedDict[int, Path] = OrderedDict()
+        self._asked: set[int] = set()   # steps a bundle was asked for: their files stay
 
     @property
     def is_first(self) -> bool:
@@ -143,13 +173,47 @@ class StageCompute:
     def remember(self, step: int, entry: RingEntry) -> None:
         """Keep what a replay of ``step`` needs, copied to host memory. Holding the
         arrays themselves would pin ``ring_size`` steps of activations and adapter
-        snapshots in GPU (unified) memory for the whole job."""
+        snapshots in GPU (unified) memory for the whole job.
+
+        The ring holds the last ``ring_size`` steps. A step pushed out of it before the
+        coordinator has had its report (``settle``) goes to disk instead of being dropped:
+        the coordinator picks the steps it samples when their reports arrive, and reports
+        wait while the agent is reconnecting. A step dropped in that time was one an honest
+        node could not hand over."""
         self.ring[step] = {k: _to_host(v) for k, v in entry.bundle().items()}
         while len(self.ring) > self.ring_size:
-            self.ring.popitem(last=False)
+            self._push_out(*self.ring.popitem(last=False))
+
+    def _push_out(self, step: int, held: HeldEntry) -> None:
+        if step <= self.settled or self.keep_path is None:
+            return
+        path = self.keep_path(step)
+        try:
+            _write_bundle(path, held, step)
+        except Exception:        # the stage goes on; this step can no longer be handed over
+            log.exception("could not keep the bundle of step %d", step)
+            return
+        self._kept[step] = path
+        while len(self._kept) > MAX_KEPT_STEPS:
+            self._drop_kept(next(iter(self._kept)))
+
+    def _drop_kept(self, step: int) -> None:
+        path = self._kept.pop(step)
+        if step not in self._asked:
+            path.unlink(missing_ok=True)
+
+    def settle(self, step: int) -> None:
+        """The coordinator has had the report of every step up to ``step``: any of them it
+        samples has been asked for by now, so the others need not be kept past the ring."""
+        self.settled = max(self.settled, step)
+        for old in [k for k in self._kept if k <= self.settled]:
+            self._drop_kept(old)
 
     def release_ring(self) -> None:
-        """The stage is over: nothing can be fetched any more."""
+        """The stage is over. Steps the coordinator has not had the report of may still be
+        sampled: they go to disk, where the agent can hand them over. The rest is dropped."""
+        for step, held in self.ring.items():
+            self._push_out(step, held)
         self.ring.clear()
         mx.clear_cache()
 
@@ -159,11 +223,18 @@ class StageCompute:
         return adapter_weights(self.shard)
 
     def save_bundle(self, step: int, path: Path) -> bool:
+        """Write what a replay of ``step`` needs to ``path``. False if the step is not held."""
         held = self.ring.get(step)
-        if held is None:
+        if held is not None:
+            self._asked.add(step)
+            _write_bundle(path, held, step)
+            return True
+        kept = self._kept.get(step)
+        if kept is None or not kept.is_file():
             return False
-        tensors = {k: from_numpy(a, name) for k, (a, name) in held.items()}
-        mx.save_safetensors(str(path), tensors, metadata={"step": str(step)})
+        self._asked.add(step)
+        if kept != path:
+            shutil.copyfile(kept, path)
         return True
 
     # ------------------------------------------------------------ checkpoints

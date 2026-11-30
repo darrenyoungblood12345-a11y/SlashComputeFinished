@@ -118,7 +118,7 @@ class Auth:
             raise AuthError("Google sign-in failed.", 401)
         info = self.verify_google(id_token, client_id)
         self._spend_nonce(info.get("nonce"))
-        return self._issue(self._account_for(info))
+        return self._issue(self._account_for(info), sub=info["sub"])
 
     def _account_for(self, info: dict) -> User:
         """The account of a verified Google identity: its own, a new one, or one that holds its
@@ -147,14 +147,23 @@ class Auth:
             s.commit()
             return user
 
-    def _issue(self, user: User) -> tuple[User, str]:
+    def _issue(self, user: User, sub: Optional[str] = None) -> tuple[User, str]:
+        """A new session for ``user``; ``sub`` is the Google identity it is being issued to.
+
+        Under the lock that rebinds accounts: between finding the account and this, another
+        sign-in may have handed it to a different Google identity and ended its sessions. A
+        session added after that would leave the previous holder signed in to an account that
+        is no longer theirs."""
         token = secrets.token_urlsafe(32)
-        with self.db.session() as s:
+        with self._create_lock, self.db.session() as s:
             current = s.get(User, user.id)      # as it is now: a ban may have landed meanwhile
             if current is None:
                 raise AuthError("Sign-in failed.", 401)
             if current.banned:
                 raise AuthError("This account is banned.", 403)
+            if sub is not None and current.google_sub != sub:
+                raise AuthError("This account was just signed in to by another Google identity. "
+                                "Try again.", 409)
             s.add(SessionRow(
                 token_hash=_token_hash(token),
                 user_id=current.id,

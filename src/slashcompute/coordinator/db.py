@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import UniqueConstraint, event
 from sqlmodel import Field, Session, SQLModel, create_engine
+
+from slashcompute.common.config import google_client_id
+
+log = logging.getLogger(__name__)
 
 
 def now() -> float:
@@ -220,16 +225,7 @@ class Database:
                 conn.exec_driver_sql("ALTER TABLE users ADD COLUMN google_sub VARCHAR")
             if "bio" not in user_cols:
                 conn.exec_driver_sql("ALTER TABLE users ADD COLUMN bio VARCHAR")
-            # Accounts used to be opened with an email and a password nobody verified. Whoever
-            # holds a session issued that way may not own the address: end those sessions and
-            # make the stored passwords inert. The account, its credits and its nodes stay, and
-            # go to whoever Google says holds the email at their next sign-in.
-            conn.exec_driver_sql(
-                "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users "
-                "WHERE password_hash != '' AND password_hash NOT LIKE 'google$%')")
-            conn.exec_driver_sql(
-                "UPDATE users SET password_hash = '' "
-                "WHERE password_hash != '' AND password_hash NOT LIKE 'google$%'")
+            self._retire_passwords(conn)
             usage_cols = {row[1] for row in
                           conn.exec_driver_sql("PRAGMA table_info(usage_records)").fetchall()}
             if "billed_flops" not in usage_cols:
@@ -241,6 +237,51 @@ class Database:
                 "ON credit_txns (user_id) WHERE kind = 'welcome'"
             )
             conn.commit()
+
+    @staticmethod
+    def _retire_passwords(conn) -> None:
+        """Accounts used to be opened with an email and a password nobody verified. Whoever holds
+        a session issued that way may not own the address, so once Google can vouch for who does,
+        those sessions end and the stored passwords become inert. The account, its credits and
+        its nodes stay, and go to whoever Google says holds the email at their next sign-in.
+
+        Only once Google sign-in is set up: it is the one way back in. A pool upgraded before
+        that would lose every member and its admin with nothing to sign in through, so until
+        then its members stay signed in as they were. What is retired is kept aside
+        (``retired_passwords``, ``retired_sessions``), so the cutover can be undone by hand."""
+        legacy = "password_hash != '' AND password_hash NOT LIKE 'google$%'"
+        count = conn.exec_driver_sql(f"SELECT COUNT(*) FROM users WHERE {legacy}").scalar() or 0
+        if not count:
+            return
+        if not google_client_id():
+            log.warning(
+                "%d account(s) from before Google sign-in keep their sessions: this pool has no "
+                "Google client ID, so nobody could sign back in. Set SLASHCOMPUTE_GOOGLE_CLIENT_ID "
+                "to finish the move (their sessions end then, and each account goes to whoever "
+                "Google says holds its email).", count)
+            return
+        conn.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS retired_passwords (user_id VARCHAR PRIMARY KEY, "
+            "password_hash VARCHAR NOT NULL, retired_at FLOAT NOT NULL)")
+        conn.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS retired_sessions (token_hash VARCHAR PRIMARY KEY, "
+            "user_id VARCHAR NOT NULL, created_at FLOAT NOT NULL, expires_at FLOAT NOT NULL, "
+            "retired_at FLOAT NOT NULL)")
+        stamp = (now(),)
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO retired_passwords (user_id, password_hash, retired_at) "
+            f"SELECT id, password_hash, ? FROM users WHERE {legacy}", stamp)
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO retired_sessions "
+            "(token_hash, user_id, created_at, expires_at, retired_at) "
+            "SELECT token_hash, user_id, created_at, expires_at, ? FROM sessions "
+            f"WHERE user_id IN (SELECT id FROM users WHERE {legacy})", stamp)
+        conn.exec_driver_sql(
+            f"DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE {legacy})")
+        conn.exec_driver_sql(f"UPDATE users SET password_hash = '' WHERE {legacy}")
+        log.warning("retired the passwords and sessions of %d account(s) from before Google "
+                    "sign-in; each is taken over by the first Google sign-in with its email",
+                    count)
 
     def session(self) -> Session:
         return Session(self.engine, expire_on_commit=False)

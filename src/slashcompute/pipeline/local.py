@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from slashcompute.jobs import LoraFinetuneSpec
 from slashcompute.pipeline.data import load_examples
@@ -17,10 +17,11 @@ from slashcompute.transport import Link, MemoryLink
 
 
 def build_compute(spec: LoraFinetuneSpec, start: int, end: int, num_layers: int,
-                  ring_size: int = 8) -> StageCompute:
+                  ring_size: int = 8,
+                  keep_path: Optional[Callable[[int], Path]] = None) -> StageCompute:
     shard, _ = load_shard(spec.model, start, end, num_layers)
     apply_lora(shard, spec.lora_targets, spec.lora_rank, spec.lora_scale, spec.seed)
-    return StageCompute(shard, spec.learning_rate, ring_size)
+    return StageCompute(shard, spec.learning_rate, ring_size, keep_path)
 
 
 async def run_local_pipeline(spec: LoraFinetuneSpec, boundaries: list[int], workdir: Path,

@@ -55,6 +55,12 @@ class StageSession:
         dest.parent.mkdir(parents=True, exist_ok=True)
         return self.compute.save_bundle(step, dest)
 
+    def settle(self, step: int) -> None:
+        """The coordinator has had the report of every step up to ``step`` (see
+        ``StageCompute.settle``)."""
+        if self.compute is not None:
+            self.compute.settle(step)
+
     async def cancel(self) -> None:
         if self.task is not None and not self.task.done():
             self.task.cancel()
@@ -160,7 +166,8 @@ async def run_stage(ctx: WorkerContext, emit: OnMessage) -> StageResult:
             resume_from = ctx.http.get_file(asg.checkpoint_url, ctx.job_dir / "resume.safetensors")
 
         compute = build_compute(spec, asg.layer_start, asg.layer_end, asg.num_layers,
-                                ring_size=asg.verify_ring_size)
+                                ring_size=asg.verify_ring_size,
+                                keep_path=lambda step: bundle_path(ctx.job_dir, step))
         if resume_from is not None:
             compute.load_checkpoint(resume_from)
 
@@ -248,9 +255,10 @@ def _export_bundle(ctx: WorkerContext, msg: dict) -> dict:
 
 async def _serve_stdin(ctx: WorkerContext, reader: asyncio.StreamReader,
                        answer: Callable[[dict], None]) -> None:
-    """What the daemon asks of a sandboxed worker, one JSON line each on stdin:
-    ``{"type":"drain"}``, and ``{"type":"bundle","job_id":…,"epoch":…,"step":…}`` for a
-    sampled step, which is answered on stdout (see ``_export_bundle``)."""
+    """What the daemon asks of or tells a sandboxed worker, one JSON line each on stdin:
+    ``{"type":"drain"}``, ``{"type":"bundle","job_id":…,"epoch":…,"step":…}`` for a sampled
+    step, which is answered on stdout (see ``_export_bundle``), and
+    ``{"type":"settled","step":…}`` once the coordinator has had the reports up to a step."""
     while line := await reader.readline():
         try:
             msg = json.loads(line)
@@ -262,6 +270,8 @@ async def _serve_stdin(ctx: WorkerContext, reader: asyncio.StreamReader,
             ctx.session.request_drain()
         elif msg.get("type") == "bundle":
             answer(_export_bundle(ctx, msg))
+        elif msg.get("type") == "settled" and type(msg.get("step")) is int:
+            ctx.session.settle(msg["step"])
 
 
 def _stdin_is_pipe() -> bool:

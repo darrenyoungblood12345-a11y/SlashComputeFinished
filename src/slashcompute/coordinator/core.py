@@ -31,7 +31,7 @@ from slashcompute.common.reliable import is_sequenced
 from slashcompute.community.auth import Auth
 from slashcompute.community.credits import Credits
 from slashcompute.coordinator.checkpoints import CheckpointStore
-from slashcompute.coordinator.db import Checkpoint, Database, Job, Node, now
+from slashcompute.coordinator.db import Checkpoint, Database, Job, Node, StageRun, now
 from slashcompute.coordinator.ledger import Ledger
 from slashcompute.coordinator.recovery import Recovery
 from slashcompute.coordinator.registry import Assignment, CloseFn, NodeState, Registry, SendFn
@@ -91,17 +91,28 @@ class Coordinator:
         # tensor and file work shares one thread.
         self._mlx = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coordinator-mlx")
         self._load_jobs()
+        self.verification.recover()
 
     def _load_jobs(self) -> None:
         """Unfinished jobs survive a coordinator restart and resume from their
-        last checkpoint once nodes reconnect."""
+        last checkpoint once nodes reconnect. No epoch survives one: the stages that were
+        running are recorded as ended now, so the replays still queued for them stop waiting
+        for a stage end nobody would ever report (and with them the earnings they hold up)."""
         with self.db.session() as s:
             rows = s.exec(select(Job)).all()
+            for run in s.exec(select(StageRun).where(StageRun.ended_at == None)).all():  # noqa: E711
+                run.ended_at, run.end_reason = now(), "coordinator restarted"
+                s.add(run)
+            s.commit()
         for row in rows:
             spec = parse_spec(json.loads(row.spec_json))
             if row.status in ACTIVE:
                 row.status = "recovering"
                 self.db.save(row)
+            elif row.status in TERMINAL:
+                # FLOPs returned to a finished job just before a stop (a forfeited hold) are
+                # still in its reserve: hand them to the requester. A no-op otherwise.
+                self.credits.settle_job(row.id)
             self.jobs[row.id] = JobRuntime(row=row, spec=spec)
 
     # ------------------------------------------------------------ lifecycle
@@ -249,6 +260,10 @@ class Coordinator:
         if not 0 <= stage_idx < len(cur.plans):
             raise ValueError(f"epoch {epoch} has no stage {stage_idx}")
         async with self.checkpoint_lock(job_id):
+            if job.current is not cur or cur.closed:
+                # Ended while this upload waited its turn (a failed check, say, which may also
+                # have dropped the checkpoints this one builds on): it must not be recorded.
+                raise ValueError("unknown or stale job epoch")
             # A recorded step is never merged again: it may be the file a resuming stage is
             # downloading right now (every stage re-uploads it on a drain just after a resume).
             fresh = step > job.row.last_checkpoint_step
@@ -258,6 +273,44 @@ class Coordinator:
                 job.row.last_checkpoint_step = step
                 self.db.save(job.row)
                 self.db.add(Checkpoint(job_id=job_id, step=step, path=str(merged)))
+
+    async def distrust_from(self, job: JobRuntime, step: int, reason: str) -> None:
+        """A check rejected what a node computed at ``step``, so everything trained from that
+        step on rests on it, the checkpoints included. Drop those and go back to the newest one
+        from before it (or to the start): the next epoch must not inherit the rejected adapter.
+        An epoch already running from such a checkpoint is restarted. A job that had finished is
+        not reopened; its record says what its adapter contains."""
+        row = job.row
+        async with self.checkpoint_lock(job.id):     # after any merge or export under way
+            if row.status in TERMINAL:
+                if row.status == "completed" and row.last_checkpoint_step >= step:
+                    row.error = (f"{reason}: the adapter includes training from step {step} on "
+                                 "that was not redone")
+                    self.db.save(row)
+                return
+            with self.db.session() as s:
+                rows = s.exec(select(Checkpoint).where(Checkpoint.job_id == job.id)).all()
+                keep = max((c.step for c in rows if c.step < step), default=0)
+                dropped = sorted({c.step for c in rows if c.step >= step})
+                for c in rows:
+                    if c.step >= step:
+                        s.delete(c)
+                s.commit()
+            if dropped or row.last_checkpoint_step >= step:
+                for old in dropped:
+                    self.checkpoints.merged_path(job.id, old).unlink(missing_ok=True)
+                row.last_checkpoint_step = min(row.last_checkpoint_step, keep)
+                row.progress_step = min(row.progress_step, keep)
+                self.db.save(row)
+                log.warning("job %s goes back to step %d: %s (dropped checkpoint(s) at step %s)",
+                            job.id, keep, reason, ", ".join(map(str, dropped)) or "none")
+            cur = job.current
+            if cur is not None and not cur.closed and cur.resume_step >= step:
+                # It started from one of those checkpoints (replays often run after the next
+                # epoch has begun). Its uploads are refused from here on: see on_checkpoint_upload.
+                await self.recovery.abort_epoch(
+                    job, f"{reason}: it resumed from step {cur.resume_step}, after the rejected "
+                         f"step {step}", count=False)
 
     # ------------------------------------------------------------ agent sessions
 

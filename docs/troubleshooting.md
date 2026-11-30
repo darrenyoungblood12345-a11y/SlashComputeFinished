@@ -197,16 +197,25 @@ means.
 **Earnings say "pending checks".** A training step is charged to its job at once but only held for
 the Mac that ran it. The hold is paid when the epoch has ended and every step sampled from it has
 been replayed by another Mac, or after `SLASHCOMPUTE_VERIFY_QUEUE_TIMEOUT_S` (300 s) if no other
-Mac became free to replay it. On a pool with a single Mac that wait is the whole delay.
+Mac became free to replay it. On a pool with a single Mac that wait is the whole delay, and the
+sampled steps themselves (about 1 in 20, `SLASHCOMPUTE_VERIFY_RATE`) are not paid: nobody could
+check them, so their FLOPs go back to the job. A coordinator restart does not hold earnings up:
+replays left waiting get the same 300 s from the restart.
 
 **A Mac earned nothing for an epoch.** `GET /verifications` on the coordinator shows why:
 
 | Status | Meaning | What happens to the money |
 |---|---|---|
 | `passed` | Another Mac recomputed the step and agreed | Paid with the rest of the epoch |
-| `failed` | The replay disagreed, the uploaded bundle was not what the Mac committed to at step time, or the step was billed above what its rows cost | The Mac's whole hold for that epoch goes back to the job, the epoch restarts without it, and it gets no work until it reconnects and passes a canary |
-| `refused` | The Mac did not hand over a sampled step while its stage was still running (an error, no upload within `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S`, or it left) | That step is not paid. `SLASHCOMPUTE_VERIFY_MAX_TARGET_ERRORS` (2) of these in one epoch count as `failed`; leaving does not count towards it |
-| `error` | Nobody's fault: no verifier, a verifier that broke, a stage that had already stopped, a coordinator restart | Nothing: paid with the rest of the epoch |
+| `failed` | The replay disagreed, the uploaded bundle was not what the Mac committed to at step time, or the step was billed above what its rows cost | The Mac's whole hold for that epoch goes back to the job, the epoch restarts without it, and it gets no work until it reconnects and passes a canary. Unless only the bill was wrong, the job also goes back to its newest checkpoint from before the rejected step (the job's `error` says so; a job that had already completed is not reopened, and its `error` says what its adapter contains) |
+| `refused` | The Mac did not hand over a sampled step (an error, no upload within `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S`, or it left), whether or not its stage had stopped by then | Nothing it was held for in that epoch so far is paid; it goes on earning from there. `SLASHCOMPUTE_VERIFY_MAX_TARGET_ERRORS` (2) of these in one epoch count as `failed`; leaving does not count towards it |
+| `error` | Nobody's fault: no verifier, a verifier that broke, a coordinator restart | The sampled step is not paid (it was never checked); the rest of the epoch is |
+
+An agent keeps what a replay needs for every step until the coordinator has acknowledged that
+step's report, on disk if need be (`~/.slashcompute/agent/jobs/<job>/epoch<n>/bundle_<step>.safetensors`),
+and Stop waits up to 10 s for the coordinator to ask for the last steps. So `refused` on a Mac that
+was running normally means an agent from before this was added (update it), a worker that was
+killed, or a Mac that kept the step back.
 
 ## Is the app running the code you think?
 
