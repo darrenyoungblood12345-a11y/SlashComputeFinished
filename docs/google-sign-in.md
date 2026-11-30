@@ -64,9 +64,16 @@ client's authorized redirect URIs, or tell us and we move the callback to the ro
 
 Upgrading a pool that had email-and-password accounts:
 
-- Every session opened with a password ends at the first start, and the stored passwords are
-  blanked. Agents and LLM nodes still running on such a session keep computing on a LAN pool but
-  stop earning for an account until their Mac signs in again.
+- Every session opened with a password ends at the first start **with a Google client ID set**,
+  and the stored passwords are blanked. Agents and LLM nodes still running on such a session keep
+  computing on a LAN pool but stop earning for an account until their Mac signs in again.
+- Until a client ID is set nothing is ended: there would be no way back in. The coordinator logs
+  how many accounts are waiting, and whoever was signed in stays signed in. Nobody can sign in
+  anew until then, so set the client ID before the 30-day sessions run out.
+- What the move ends is kept in the pool's database, in `retired_passwords` and
+  `retired_sessions`. To go back to the version before, stop the coordinator and copy them back
+  before starting the old one:
+  `sqlite3 ~/.slashcompute/coordinator/coordinator.db "UPDATE users SET password_hash = (SELECT password_hash FROM retired_passwords r WHERE r.user_id = users.id) WHERE id IN (SELECT user_id FROM retired_passwords); INSERT OR IGNORE INTO sessions (token_hash, user_id, created_at, expires_at) SELECT token_hash, user_id, created_at, expires_at FROM retired_sessions;"`
 - The accounts themselves stay, with their credits and nodes. An account is taken over by
   the first Google sign-in whose verified email matches it.
 - An account whose email no Google account holds can no longer be signed in to.
@@ -77,6 +84,7 @@ Upgrading a pool that had email-and-password accounts:
 |---|---|---|
 | `Google sign-in is not set up in this build of the app.` | No client ID in `config.py` or the environment | Set it (above) |
 | `This pool runs an older version without Google sign-in.` | The coordinator predates this flow | Update the Mac hosting the pool |
+| The browser says `This sign-in was replaced by a newer one, or cancelled.` | You pressed Sign in again, signed out or connected to another pool while that tab was open. Only the latest sign-in counts, and the session that tab obtained was ended | Use the newest tab, or press Sign in with Google again |
 | `This pool takes sign-ins from a different build of the app.` | The pool and the app have different client IDs | Use the same build on both, or the same `SLASHCOMPUTE_GOOGLE_CLIENT_ID` |
 | `Could not open your browser to sign in.` | macOS has no default browser to hand the page to | Set a default browser and press the button again |
 | The tab says `This sign-in link has expired or was already used.` | The browser came back after 10 minutes, twice, or to another copy of the app | Press **Sign in with Google** again |

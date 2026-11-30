@@ -58,3 +58,15 @@
 - Google blocks its sign-in page in embedded web views (WKWebView): a desktop app must use the system
   browser with a loopback redirect. All pools share one client ID, so bind each ID token to its pool with
   a nonce the pool issues.
+- A rule of the form "X is excused when the node's stage has stopped" is a rule the node controls: it
+  decides when its stage stops. Excuse only what the other side cannot bring about, and where an honest
+  node could not comply (bundles gone by the time they are asked for), fix that on its side first.
+- "Sent before the acknowledgement" only orders two messages on one live connection. On a resumed
+  session the Welcome's `last_seq` arrives before the messages the peer held back: never treat it as
+  an acknowledgement of anything that those messages may still refer to.
+- A destructive migration must check that what replaces the thing it removes is usable (sessions were
+  deleted on pools with no Google client ID, so nobody could sign in), and keep what it removes.
+- A result that arrives late must be checked against what the user did meanwhile at the moment it is
+  stored, under the same lock as the user's action (the sign-in callback against sign-out).
+- A default argument (`timeout=LEAVE_FLUSH_S`) is bound when the function is defined: a test that
+  patches the constant changes nothing. Read the module value inside the function.

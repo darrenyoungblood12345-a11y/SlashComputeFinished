@@ -1,3 +1,52 @@
+# Hermes scan of 390278a: eight open major bugs (2026-11-30)
+
+Source: Hermes OS dashboard, Repos tab, SlashComputeFinished, scanned at main 390278a.
+Base: SlashComputeFinished main at 390278a. Branch: claude/slash-compute-bugs-e59b10. Baseline: 739 passed.
+
+- [x] `google-password-account-preclaim-0002` (what was left of it): a sign-in that found its account
+      and was then overtaken by another Google identity taking that account over still got a session.
+      Sessions are now issued under the lock that rebinds accounts, for the identity that signed in.
+- [x] `oauth-cutover-locks-out-legacy-pool-3b39`: password sessions and hashes are retired only once a
+      Google client ID is set; what is retired is kept in `retired_passwords` / `retired_sessions`.
+- [x] `stale-oauth-callback-undoes-signout-d96a`: the shell has one current sign-in. Starting another,
+      signing out or changing pool ends it, checked again under the settings lock before the session is
+      stored; a session obtained by a superseded sign-in is ended at the pool.
+- [x] `fabricated-training-flop-payout-0003` (what was left of it): a sampled step is paid only if its
+      replay passed. Not handing one over costs the node what it was held for in the epoch so far,
+      stage stopped or not; a check nobody could make costs the sampled step.
+- [x] `evicted-bundles-forfeit-honest-earnings-c6e7`: agents keep a step's bundle until the coordinator
+      has acknowledged its report (on disk once it leaves the ring, and past the end of the stage);
+      Stop waits up to 10 s for the coordinator to ask for the last steps.
+- [x] `orphaned-replay-blocks-training-credit-3a34`: a restart closes the stage rows it interrupted, and
+      a queued replay of an epoch that is gone times out even without a recorded stage end.
+- [x] `crash-releases-rejected-training-hold-172c`: a verdict and its forfeit are one transaction; a
+      hold with a failed replay on record is returned to the job, never paid.
+- [x] `recovery-reuses-rejected-checkpoint-c8b0`: a failed check drops the checkpoints from the rejected
+      step on and the job resumes from the newest one before it; an epoch already running from one of
+      them is restarted; a late upload from the aborted epoch is refused.
+- [x] Docs: troubleshooting (earnings table), google-sign-in (upgrade, rollback SQL), README
+- [ ] Rebuild + reinstall the app (the installed one still carries the old agent and shell)
+- [ ] PR to SlashComputeFinished
+
+## Results
+
+Full suite: 769 passed, 0 failed (739 at base; 30 new tests, 8 changed for the new rules). The 38 new or
+changed tests fail against the source at 390278a. One full run under machine load ~37 had two
+LLM-inference timing tests fail (`test_mixed_load_with_a_node_dropped_mid_run`,
+`test_remove_mid_reply_lets_the_reply_finish`); they pass alone and in the next full run.
+
+Not verified: a real pool (two Macs, a real replay failing), a sign-in against real Google, and the
+installed app. Hermes still lists the eight bugs until this is merged to main and rescanned.
+
+## Decisions worth a second look
+
+- On a pool with one Mac nothing can be replayed, so the sampled steps (5%) are never paid: their FLOPs
+  go back to the job. Before, they were paid unchecked after the 300 s wait.
+- A Mac that does not hand over a sampled step loses what it was held for in that epoch so far, even
+  the first time (before: that one step, and nothing at all once its stage had stopped). An agent from
+  before this change, connected to a new coordinator, can hit this after a long reconnect.
+- A completed job whose adapter rests on a rejected step is flagged in its `error`, not rerun.
+
 # Remove grants and the credit split
 
 Base: SlashComputeFinished main at 6c1f808. Branch: claude/remove-grants-feature-6a8611.
