@@ -1,12 +1,14 @@
 """Training pays a node only once the steps sampled from its epoch have been checked.
 
 A step is charged to its job at once but held for the node. A failed replay returns the whole
-hold to the job, a sampled step the node keeps back is not paid, and what is left is paid when
-the epoch has ended with nothing of it still being checked.
+hold to the job, a node that keeps back a sampled step is paid nothing it was held for so far, a
+sampled step nobody could check is not paid, and what is left is paid when the epoch has ended
+with nothing of it still being checked.
 """
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 
 import mlx.core as mx
@@ -17,7 +19,9 @@ from slashcompute.common import protocol as P
 from slashcompute.common.config import EngineConfig
 from slashcompute.community.credits import POT_ID, InsufficientCredits
 from slashcompute.coordinator.core import Coordinator
-from slashcompute.coordinator.db import EarningHold, StageRun, User, Verification, now
+from slashcompute.coordinator.db import (
+    Checkpoint, EarningHold, StageRun, User, Verification, now,
+)
 from slashcompute.coordinator.partitioner import StagePlan
 from slashcompute.coordinator.scheduler import EpochState
 from slashcompute.jobs import LoraFinetuneSpec
@@ -245,21 +249,24 @@ async def test_a_step_billed_above_what_its_rows_cost_fails_its_replay(pool):
     assert pool.hold().status == "forfeited"
 
 
-async def test_a_sampled_step_kept_back_is_not_paid(pool):
-    """Answering every sampled step with an error used to be a free way never to be checked."""
+async def test_keeping_back_a_sampled_step_costs_what_was_held_so_far(pool):
+    """Answering every sampled step with an error used to be a free way never to be checked,
+    and at the price of that one step it still paid: nineteen made-up steps for one given up."""
     core, credits = pool.core, pool.core.credits
     for step in (1, 2, 3):
         await pool.step(step)
     first = await pool.sample(1)
     await pool.hand_over(first, 1, error="bundle no longer held")
     assert pool.status(first) == "refused"
-    assert pool.spent() == pytest.approx(2 * pool.cost)
-    assert credits.pending_earnings(pool.host.id) == pytest.approx(2 * pool.cost)
-    assert core.registry.get("worker").canary_passed is True    # once can be bad luck
+    assert pool.spent() == pytest.approx(0.0)                    # all three, not just the one asked for
+    assert credits.pending_earnings(pool.host.id) == 0.0
+    assert core.registry.get("worker").canary_passed is True    # not yet treated as a cheat
     assert not pool.job.current.closed
+    await pool.step(4)                                          # and it can go on earning
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(pool.cost)
 
-    second = await pool.sample(2)
-    await pool.hand_over(second, 2, error="bundle no longer held")
+    second = await pool.sample(4)
+    await pool.hand_over(second, 4, error="bundle no longer held")
     assert pool.status(second) == "refused"
     assert pool.hold().status == "forfeited" and pool.spent() == pytest.approx(0.0)
     assert core.registry.get("worker").canary_passed is False
@@ -276,18 +283,24 @@ async def test_a_bundle_that_is_not_what_the_node_committed_to_is_a_failed_check
     assert pool.hold().status == "forfeited" and pool.spent() == pytest.approx(0.0)
 
 
-async def test_a_stage_that_had_stopped_owes_no_bundle(pool):
-    """The last steps of a stage are sampled as it winds down: by then it holds nothing."""
+async def test_stopping_its_stage_does_not_excuse_a_sampled_step(pool):
+    """A stage that had stopped used to owe nothing. A stage stops whenever its node likes: a
+    node asked for a step it had made up ended its stage, answered that the bundle was gone,
+    and was paid for the whole epoch. An honest agent keeps the bundle past the end of its
+    stage, until the coordinator has had the step's report."""
     core, credits = pool.core, pool.core.credits
     await pool.step(1)
-    vid = await pool.sample(1)
-    pool.job.current.finished[0] = "done"
-    await pool.hand_over(vid, 1, error="bundle no longer held")
-    assert pool.status(vid) == "error"
-    assert credits.pending_earnings(pool.host.id) == pytest.approx(pool.cost)
+    await pool.step(2)
+    vid = await pool.sample(2)
+    pool.job.current.finished[0] = "error"
+    await pool.hand_over(vid, 2, error="bundle no longer held")
+    assert pool.status(vid) == "refused"
+    assert credits.pending_earnings(pool.host.id) == 0.0
     pool.end_epoch()
-    assert core.verification.settle_holds() == 1
-    assert credits.balance(pool.host.id) == pytest.approx(pool.cost)
+    core.verification.settle_holds()
+    assert credits.balance(pool.host.id) == 0.0
+    assert credits.lifetime_earned(pool.host.id) == 0.0
+    assert pool.spent() == pytest.approx(0.0)
 
 
 async def test_a_bundle_that_never_comes_counts_as_kept_back(pool):
@@ -300,7 +313,7 @@ async def test_a_bundle_that_never_comes_counts_as_kept_back(pool):
     core.cfg.verify_fetch_timeout_s = 0.0
     await core.verification.tick()
     assert pool.status(vid) == "refused"
-    assert pool.spent() == pytest.approx(pool.cost)
+    assert pool.spent() == pytest.approx(0.0)
 
 
 async def test_a_node_that_leaves_with_a_sampled_step_is_not_paid_for_it(pool):
@@ -316,11 +329,13 @@ async def test_a_node_that_leaves_with_a_sampled_step_is_not_paid_for_it(pool):
     assert credits.lifetime_earned(pool.host.id) == 0.0
 
 
-async def test_a_replay_nobody_can_run_is_dropped_and_the_node_is_paid(pool):
-    """With no other Mac to replay it, the check would wait for ever and so would the pay."""
+async def test_a_replay_nobody_can_run_is_dropped_and_the_rest_is_paid(pool):
+    """With no other Mac to replay it, the check would wait for ever and so would the pay. The
+    step that was sampled went unchecked, so it is the one step not paid."""
     core, credits = pool.core, pool.core.credits
     await core.recovery.on_node_lost("checker", "disconnected")
     await pool.step(1)
+    await pool.step(2)
     vid = await pool.sample(1)
     await pool.hand_over(vid, 1)
     core.cfg.verify_queue_timeout_s = 0.0
@@ -329,6 +344,23 @@ async def test_a_replay_nobody_can_run_is_dropped_and_the_node_is_paid(pool):
     pool.end_epoch()
     await core.verification.tick()
     assert pool.status(vid) == "error"
+    assert credits.balance(pool.host.id) == pytest.approx(pool.cost)
+    assert pool.spent() == pytest.approx(pool.cost)             # the other went back to the job
+    assert core.registry.get("worker").canary_passed is True    # nobody's fault
+
+
+async def test_a_replay_its_checker_could_not_run_pays_everything_but_that_step(pool):
+    core, credits = pool.core, pool.core.credits
+    await pool.step(1)
+    await pool.step(2)
+    vid = await pool.sample(2)
+    await pool.hand_over(vid, 2)
+    await core.verification.tick()
+    await core.verification.on_result("checker", P.VerifyResult(
+        verify_id=vid, kind="replay", error="out of memory"))
+    assert pool.status(vid) == "error"
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
     assert credits.balance(pool.host.id) == pytest.approx(pool.cost)
 
 
@@ -346,8 +378,8 @@ async def test_an_account_does_not_check_its_own_work_on_a_public_pool(pool):
 
 
 async def test_holds_and_open_checks_survive_a_restart(pool, tmp_path):
-    await pool.step(1)
-    await pool.step(2)
+    for step in (1, 2, 3):
+        await pool.step(step)
     fetching = await pool.sample(1)
     queued = await pool.sample(2)
     await pool.hand_over(queued, 2)
@@ -356,9 +388,199 @@ async def test_holds_and_open_checks_survive_a_restart(pool, tmp_path):
     rows = {vid: again.db.get(Verification, vid) for vid in (fetching, queued)}
     assert (rows[fetching].status, rows[fetching].detail) == ("error", "coordinator restarted")
     assert rows[queued].status == "queued"
+    # the step whose bundle can no longer be fetched went unchecked: it is not held any more
     assert again.credits.pending_earnings(pool.host.id) == pytest.approx(2 * pool.cost)
     assert again.verification.settle_holds() == 0               # one check is still to run
     again.cfg.verify_queue_timeout_s = 0.0
-    again.recovery._close_stage_run(pool.job.id, 1, 0, "aborted")
     await again.verification.tick()
-    assert again.credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert again.credits.balance(pool.host.id) == pytest.approx(pool.cost)
+
+
+async def test_a_restart_does_not_leave_a_queued_replay_waiting_for_ever(pool, tmp_path):
+    """The coordinator stopped while the stage ran, so nothing recorded its end. A replay
+    queued for it only timed out once its stage had ended: with no Mac to replay it, it stayed
+    queued, and the earnings it held up were never paid or returned."""
+    await pool.step(1)
+    await pool.step(2)
+    vid = await pool.sample(2)
+    await pool.hand_over(vid, 2)
+
+    again = Coordinator(_config(tmp_path))                      # no node has come back
+    with again.db.session() as s:
+        run = s.exec(select(StageRun).where(StageRun.job_id == pool.job.id)).one()
+    assert run.ended_at is not None and run.end_reason == "coordinator restarted"
+    await again.verification.tick()
+    assert again.db.get(Verification, vid).status == "queued"   # it gets its time to find a Mac
+    again.cfg.verify_queue_timeout_s = 0.0
+    await again.verification.tick()
+    assert again.db.get(Verification, vid).status == "error"
+    assert again.credits.open_holds() == []
+    assert again.credits.balance(pool.host.id) == pytest.approx(pool.cost)
+
+
+async def test_a_queued_replay_of_an_epoch_that_is_gone_runs_out_without_a_stage_end(pool):
+    core = pool.core
+    await core.recovery.on_node_lost("checker", "disconnected")
+    await pool.step(1)
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    pool.job.current.closed = True                              # ended, its stage row never closed
+    core.cfg.verify_queue_timeout_s = 0.0
+    await core.verification.tick()
+    await core.verification.tick()
+    assert pool.status(vid) == "error"
+    assert core.credits.open_holds() == []
+
+
+async def test_a_failed_check_and_its_forfeit_are_written_together(pool, monkeypatch):
+    """The verdict used to be saved first and the hold forfeited after. A coordinator that
+    stopped in between came back to a failed replay and an untouched hold, and paid it."""
+    core = pool.core
+    await pool.step(1)
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    await core.verification.tick()                              # the checker has it
+
+    def crash(*a, **kw):
+        raise RuntimeError("the coordinator stopped here")
+
+    monkeypatch.setattr(core.credits, "forfeit_hold", crash)
+    mx.save_safetensors(str(core.verification.result_path(vid)), {"out": pool.tensors(1)["out"] + 1.0})
+    with pytest.raises(RuntimeError):
+        await core.verification.on_result("checker", P.VerifyResult(verify_id=vid, kind="replay"))
+    assert pool.status(vid) == "running"                        # no verdict without its forfeit
+    assert pool.hold().status == "held"
+
+
+async def test_a_hold_with_a_failed_replay_on_record_is_never_paid(pool, tmp_path):
+    """A database an earlier version stopped on: the replay failed, the hold was never touched."""
+    await pool.step(1)
+    await pool.step(2)
+    start = pool.core.credits.balance(pool.requester.id)
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    pool.core.db.update(Verification, vid, status="failed", detail="replay mismatch", finished_at=now())
+
+    again = Coordinator(_config(tmp_path))
+    assert again.verification.settle_holds() == 0
+    assert again.credits.balance(pool.host.id) == 0.0
+    assert again.credits.lifetime_earned(pool.host.id) == 0.0
+    assert again.credits.job_account(pool.job.id).spent_flops == pytest.approx(0.0)
+    await again.cancel_job(again.jobs[pool.job.id])             # and the requester has it back
+    assert again.credits.balance(pool.requester.id) == pytest.approx(start + BUDGET / 2)
+
+
+# --------------------------------------------------------------------------- checkpoints
+
+
+def _checkpoint(pool, step):
+    """A merged checkpoint on record and on disk, as an upload of ``step`` leaves it."""
+    core, job = pool.core, pool.job
+    path = core.checkpoints.merged_path(job.id, step)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"adapter")
+    core.db.add(Checkpoint(job_id=job.id, step=step, path=str(path)))
+    job.row.last_checkpoint_step = job.row.progress_step = step
+    core.db.save(job.row)
+    return path
+
+
+def _checkpoint_steps(pool):
+    with pool.core.db.session() as s:
+        return sorted(c.step for c in s.exec(
+            select(Checkpoint).where(Checkpoint.job_id == pool.job.id)).all())
+
+
+async def test_a_failed_check_takes_the_job_back_before_the_rejected_step(pool):
+    """The epoch was aborted, and the next one resumed from the newest checkpoint: one merged
+    after the step the replay rejected, with the rejected node's adapter in it."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    early, late = _checkpoint(pool, 5), _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    await pool.replay(vid, 7, agrees=False)
+
+    assert job.row.status == "recovering" and job.current.closed
+    assert job.row.last_checkpoint_step == 5 and job.row.progress_step == 5
+    assert core.db.get(type(job.row), job.id).last_checkpoint_step == 5
+    assert _checkpoint_steps(pool) == [5]
+    assert early.exists() and not late.exists()
+
+
+async def test_with_no_checkpoint_from_before_it_the_job_starts_over(pool):
+    job = pool.job
+    for step in range(1, 6):
+        await pool.step(step)
+    only = _checkpoint(pool, 5)
+    vid = await pool.sample(5)                                  # the checkpoint holds this step's update
+    await pool.hand_over(vid, 5)
+    await pool.replay(vid, 5, agrees=False)
+    assert (job.row.last_checkpoint_step, job.row.progress_step) == (0, 0)
+    assert _checkpoint_steps(pool) == [] and not only.exists()
+
+
+async def test_an_epoch_already_running_from_a_rejected_checkpoint_is_restarted(pool):
+    """Replays wait until a Mac is free, which is often after the next epoch has started."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    pool.end_epoch()
+    layers = job.profile.num_layers
+    job.current = EpochState(epoch=2, plans=[StagePlan(0, "third", 0, layers, 0)], resume_step=10)
+    job.row.epoch, job.row.status = 2, "running"
+    recoveries = job.row.recoveries
+
+    await pool.replay(vid, 7, agrees=False)
+    assert job.current.closed and job.row.status == "recovering"
+    assert job.row.recoveries == recoveries                     # not this epoch's fault
+    assert job.row.last_checkpoint_step == 5 and _checkpoint_steps(pool) == [5]
+
+
+async def test_an_upload_from_the_rejected_epoch_cannot_bring_its_checkpoint_back(pool):
+    core, job = pool.core, pool.job
+    for step in range(1, 8):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    async with core.checkpoint_lock(job.id):                    # the stage's upload of step 10 waits here
+        upload = asyncio.ensure_future(core.on_checkpoint_upload(job.id, 1, 0, 10, b"late"))
+        await asyncio.sleep(0)
+        failing = asyncio.ensure_future(pool.replay(vid, 7, agrees=False))
+        await asyncio.sleep(0.05)
+    await failing
+    with pytest.raises(ValueError):
+        await upload
+    assert job.row.last_checkpoint_step == 5 and _checkpoint_steps(pool) == [5]
+
+
+async def test_overbilling_does_not_undo_training_that_was_computed_right(pool):
+    core, job = pool.core, pool.job
+    await pool.step(1, flops=core._max_step_flops(job, job.current, 0))
+    kept = _checkpoint(pool, 1)
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    await pool.replay(vid, 1, agrees=True)
+    assert pool.status(vid) == "failed" and pool.hold().status == "forfeited"
+    assert job.row.last_checkpoint_step == 1 and kept.exists()
+
+
+async def test_a_finished_job_is_not_reopened_but_says_what_its_adapter_holds(pool):
+    core, job = pool.core, pool.job
+    for step in range(1, 8):
+        await pool.step(step)
+    _checkpoint(pool, 20)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    pool.end_epoch()
+    job.row.status = "completed"
+    core.db.save(job.row)
+    await pool.replay(vid, 7, agrees=False)
+    assert job.row.status == "completed" and job.row.last_checkpoint_step == 20
+    assert "step 7" in job.row.error and "failed verification" in job.row.error
