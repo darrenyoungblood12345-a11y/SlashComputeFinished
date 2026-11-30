@@ -260,3 +260,54 @@ def test_bundle_from_the_ring_matches_step_time_digests(tiny_model, tiny_dataset
 
     c.release_ring()
     assert not c.ring and not c.save_bundle(5, path)
+
+
+def _remember(c, step):
+    x = mx.random.normal((2, 8, 64)).astype(mx.bfloat16)
+    entry = RingEntry(x, x * 2, c.current_adapters())
+    c.remember(step, entry)
+    return digest(entry.x_in), digest(entry.out)
+
+
+def _kept(folder):
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def test_a_step_leaving_the_ring_unreported_can_still_be_handed_over(tiny_model, tiny_dataset, tmp_path):
+    """The coordinator samples a step when its report arrives, and reports wait while the
+    agent reconnects. The ring dropped its oldest step regardless: an honest stage asked for a
+    step from before the drop had nothing to hand over, which counts as keeping it back."""
+    kept = tmp_path / "job"
+    c = build_compute(_spec(tiny_model, tiny_dataset), 0, 6, 6, ring_size=2,
+                      keep_path=lambda step: kept / f"bundle_{step}.safetensors")
+    digests = {}
+    for step in range(1, 7):
+        digests[step] = _remember(c, step)
+        if step == 2:
+            c.settle(2)                                     # the coordinator has had 1 and 2
+    assert list(c.ring) == [5, 6]
+    assert _kept(kept) == ["bundle_3.safetensors", "bundle_4.safetensors"]   # 1 and 2 were let go
+
+    dest = kept / "bundle_3.safetensors"
+    assert c.save_bundle(3, dest)
+    t = mx.load(str(dest))
+    assert (digest(t["x_in"]), digest(t["out"])) == digests[3]
+    assert not c.save_bundle(1, tmp_path / "gone.safetensors")
+
+    c.settle(4)                                             # 3 was asked for: its file stays
+    assert _kept(kept) == ["bundle_3.safetensors"]
+
+    c.release_ring()                                        # the stage ends with 5 and 6 unreported
+    assert not c.ring
+    assert _kept(kept) == ["bundle_3.safetensors", "bundle_5.safetensors", "bundle_6.safetensors"]
+    assert c.save_bundle(6, kept / "bundle_6.safetensors")
+    assert digest(mx.load(str(kept / "bundle_6.safetensors"))["out"]) == digests[6][1]
+
+
+def test_steps_kept_on_disk_are_bounded(tiny_model, tiny_dataset, tmp_path, monkeypatch):
+    monkeypatch.setattr("slashcompute.pipeline.stage.MAX_KEPT_STEPS", 3)
+    c = build_compute(_spec(tiny_model, tiny_dataset), 0, 6, 6, ring_size=1,
+                      keep_path=lambda step: tmp_path / f"bundle_{step}.safetensors")
+    for step in range(1, 9):                                # cut off: nothing is ever settled
+        _remember(c, step)
+    assert _kept(tmp_path) == [f"bundle_{s}.safetensors" for s in (5, 6, 7)]

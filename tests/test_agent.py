@@ -604,6 +604,32 @@ except PermissionError:
     assert "outside denied" in proc.stdout
 
 
+def test_sandboxed_worker_can_keep_and_let_go_of_bundles_in_its_job_dir(tmp_path):
+    """Steps that leave the ring unreported are written to the job directory through a temp
+    file and deleted once the coordinator has had them: the sandbox must allow all three."""
+    mx = pytest.importorskip("mlx.core")
+    del mx
+    code = f"""
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+from slashcompute.pipeline.stage import _write_bundle
+
+job = Path({str(tmp_path / 'job')!r})
+path = job / "bundle_4.safetensors"
+_write_bundle(path, {{"x_in": (np.ones((2, 3), dtype=np.float32), "float32")}}, 4)
+assert mx.load(str(path))["x_in"].shape == (2, 3)
+assert [p.name for p in job.glob(".*.safetensors")] == []
+path.unlink()
+print("kept and dropped")
+"""
+    proc = _run_sandboxed(code, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "kept and dropped" in proc.stdout
+
+
 def test_sandboxed_worker_can_build_a_metal_kernel_from_source(tmp_path):
     mx = pytest.importorskip("mlx.core")
     if not mx.metal.is_available():
@@ -1130,6 +1156,7 @@ async def _drop_then(second_welcome, tmp_path, monkeypatch, grace=30.0):
     from slashcompute.common.protocol import Heartbeat, Welcome, dump, parse_agent_message
 
     monkeypatch.setattr("slashcompute.agent.daemon.benchmark", _fake_profile)
+    monkeypatch.setattr("slashcompute.agent.daemon.LEAVE_FLUSH_S", 0.2)   # this one never acknowledges
     registers, got = [], []
 
     async def on_register(ws, n, reg):
@@ -1554,3 +1581,191 @@ def test_fetch_child_dies_promptly_on_sigterm(tmp_path):
             proc.kill()
             proc.wait()
         hub.close()
+
+
+# ------------------------------------------------------------ sampled steps are kept until reported
+
+
+class _Settling(_FakeSession):
+    """A stage that records what it is told is settled, and holds no bundle in memory."""
+
+    def __init__(self):
+        self.settled = []
+
+    def settle(self, step):
+        self.settled.append(step)
+
+    def save_bundle(self, step, dest):
+        return False
+
+
+def _reliable_daemon(tmp_path):
+    """A daemon in a reliable session whose connection is down: what it sends waits."""
+    from slashcompute.agent.daemon import AgentOptions, Daemon
+
+    daemon = Daemon(AgentOptions(url="http://127.0.0.1:9930", home=tmp_path, localhost=True))
+    daemon._reliable = True
+    uploads = {}
+    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    return daemon, uploads
+
+
+async def test_a_stage_keeps_its_steps_until_the_coordinator_has_their_reports(tmp_path):
+    from slashcompute.agent.daemon import _Stage
+
+    daemon, _ = _reliable_daemon(tmp_path)
+    session = _Settling()
+    daemon._stage = _Stage(_assignment(), session=session)
+    for step in (1, 2, 3):
+        await daemon.send(_step(step))                       # no connection: they wait in the outbox
+    assert session.settled == [] and len(daemon._unsettled) == 3
+    daemon._acknowledged(2)                                  # it has read the first two
+    assert session.settled == [2] and len(daemon._unsettled) == 1
+    daemon._acknowledged(2)
+    assert session.settled == [2]
+
+
+async def test_resuming_a_session_settles_nothing_until_what_was_held_back_has_arrived(tmp_path):
+    """The coordinator read a step's report, sampled it, and the agent dropped off before the
+    request went out. On the way back its Welcome says how far it has read, then come the
+    requests it kept. Letting the step go at the Welcome meant answering the request that
+    follows with "bundle no longer held"."""
+    from slashcompute.agent.daemon import _Stage
+    from slashcompute.common.protocol import Ack, Welcome
+
+    daemon, _ = _reliable_daemon(tmp_path)
+    session = _Settling()
+    daemon._stage = _Stage(_assignment(), session=session)
+    await daemon.send(_step(1))
+
+    class Socket:
+        async def send(self, raw):
+            pass
+
+    await daemon._on_welcome(Socket(), Welcome(node_id="x", heartbeat_interval_s=30, session=True,
+                                               resumed=True, last_seq=1, reconnect_grace_s=30))
+    assert session.settled == [] and len(daemon._unsettled) == 1 and len(daemon._outbox) == 0
+    await daemon._receive(Ack(upto=1))                       # after its held-back requests
+    assert session.settled == [1] and not daemon._unsettled
+
+
+async def test_without_acknowledgements_a_step_is_settled_once_sent(tmp_path):
+    from slashcompute.agent.daemon import _Stage
+
+    daemon, _ = _reliable_daemon(tmp_path)
+    daemon._reliable = False                                 # an older coordinator: no session
+    session = _Settling()
+    daemon._stage = _Stage(_assignment(), session=session)
+    await daemon.send(_step(4))
+    assert session.settled == [4] and not daemon._unsettled
+
+
+async def test_a_step_sampled_after_its_stage_ended_is_still_handed_over(tmp_path):
+    """The last steps of a stage are sampled as it winds down. It used to have let go of
+    everything by then and answered "bundle no longer held"."""
+    from slashcompute.agent.daemon import _Stage
+    from slashcompute.agent.worker import bundle_path
+
+    daemon, uploads = _reliable_daemon(tmp_path)
+    stage = daemon._stage = _Stage(_assignment(), session=_Settling())
+    for step in (1, 2, 3):
+        await daemon.send(_step(step))
+    job_dir = daemon.opt.paths.job_dir("j", 1)
+    for step in (2, 3):                                      # what the stage left for unreported steps
+        bundle_path(job_dir, step).write_bytes(b"step-%d" % step)
+    daemon._release(stage)
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    daemon.send = send
+    await daemon._handle(_fetch("v3", step=3))
+    assert _bundle_replies(sent)["v3"].error is None
+    assert uploads == {"/verify/v3/bundle": b"step-3"}
+
+    daemon._acknowledged(3)                                  # every report read, and 2 was not asked for
+    assert not bundle_path(job_dir, 2).exists()
+    assert bundle_path(job_dir, 3).exists()
+    await daemon._handle(_fetch("v2", step=2))
+    assert _bundle_replies(sent)["v2"].error == "bundle no longer held"
+
+
+async def test_a_stage_that_has_just_ended_still_answers_from_its_ring(tmp_path):
+    from slashcompute.agent.daemon import _Stage
+
+    daemon, sent = _verify_daemon(tmp_path)
+    uploads = {}
+    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    stage = daemon._stage = _Stage(_assignment(), session=_HeldBundle())
+    daemon._release(stage)                                   # its StageFinished went out
+    await daemon._handle(_fetch("v1"))
+    assert _bundle_replies(sent)["v1"].error is None and uploads == {"/verify/v1/bundle": b"bundle"}
+    await daemon._handle(_fetch("v2", job_id="other"))
+    assert _bundle_replies(sent)["v2"].error == "bundle no longer held"
+
+
+async def test_a_new_session_drops_what_the_old_one_was_keeping(tmp_path):
+    from slashcompute.agent.daemon import _Stage
+    from slashcompute.agent.worker import bundle_path
+    from slashcompute.common.protocol import Welcome
+
+    daemon, _ = _reliable_daemon(tmp_path)
+    stage = daemon._stage = _Stage(_assignment(), session=_Settling())
+    await daemon.send(_step(1))
+    left = bundle_path(daemon.opt.paths.job_dir("j", 1), 1)
+    left.write_bytes(b"step-1")
+    daemon._release(stage)
+
+    class Socket:
+        async def send(self, raw):
+            pass
+
+    await daemon._on_welcome(Socket(), Welcome(node_id="x", heartbeat_interval_s=30, session=True))
+    assert not daemon._unsettled and not left.exists()       # that coordinator will never ask
+
+
+async def test_stopping_waits_for_the_coordinator_to_ask_for_the_last_step(tmp_path, monkeypatch):
+    """Stop contributing drained the stage and hung up at once. The coordinator samples a step
+    when it reads its report: asked a moment later, the agent was gone, and a Mac that stopped
+    in good order was treated as having kept the step back."""
+    from slashcompute.agent.daemon import AgentOptions, Daemon, _Stage
+    from slashcompute.common.protocol import (
+        Ack, StepMetrics, VerifyBundleReady, VerifyFetch, Welcome, dump, parse_agent_message,
+    )
+
+    monkeypatch.setattr("slashcompute.agent.daemon.benchmark", _fake_profile)
+    got = []
+
+    async def on_register(ws, n, reg):
+        await ws.send(dump(Welcome(node_id="x", heartbeat_interval_s=30, session=True,
+                                   reconnect_grace_s=30)))
+        async for raw in ws:
+            msg = parse_agent_message(raw)
+            got.append(msg)
+            if isinstance(msg, StepMetrics):
+                await asyncio.sleep(0.3)                     # busy: it reads the report a little late
+                await ws.send(dump(VerifyFetch(verify_id="v9", job_id="j", epoch=1, stage_idx=0,
+                                               step=msg.step, seq=1)))
+            if getattr(msg, "seq", None) is not None:
+                await ws.send(dump(Ack(upto=msg.seq)))
+
+    server, url, _ = await _scripted_coordinator(on_register)
+    daemon = Daemon(AgentOptions(url=url, home=tmp_path, localhost=True))
+    uploads = {}
+    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    running = asyncio.create_task(daemon.run())
+    try:
+        await _until(lambda: daemon._reliable and daemon._ws is not None)
+        stage = daemon._stage = _Stage(_assignment(), session=_HeldBundle())
+        await daemon.send(_step(7))                          # its last step
+        daemon._release(stage)                               # and the stage is over
+        await asyncio.wait_for(daemon.shutdown(), 10)
+        await asyncio.wait_for(running, 10)
+        assert uploads == {"/verify/v9/bundle": b"bundle"}
+        ready = [m for m in got if isinstance(m, VerifyBundleReady)]
+        assert len(ready) == 1 and ready[0].error is None
+    finally:
+        if not running.done():
+            running.cancel()
+        server.close()

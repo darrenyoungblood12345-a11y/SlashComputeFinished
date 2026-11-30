@@ -42,8 +42,8 @@ from slashcompute.common.config import EngineConfig
 from slashcompute.common.discovery import discover
 from slashcompute.common.protocol import (
     Ack, CancelStage, Drain, DrainNotice, Heartbeat, Register, StageAssignment, StageFinished,
-    StageReady, VerifyBundleReady, VerifyFetch, VerifyRequest, VerifyResult, Welcome, dump,
-    parse_agent_message, parse_coordinator_message,
+    StageReady, StepMetrics, VerifyBundleReady, VerifyFetch, VerifyRequest, VerifyResult, Welcome,
+    dump, parse_agent_message, parse_coordinator_message,
 )
 from slashcompute.common.reliable import Inbox, Outbox, is_sequenced
 
@@ -56,6 +56,9 @@ FETCH_LOG_EVERY_S = 30.0
 # as not held.
 BUNDLE_ANSWER_TIMEOUT_S = 60.0
 BUNDLE_STOP_GRACE_S = 2.0       # a worker being stopped gets this long to answer what was asked
+# On the way out, how long to wait for the coordinator to have our last reports and the sampled
+# steps it asks for on reading them.
+LEAVE_FLUSH_S = 10.0
 
 
 def _rejection(e: Exception) -> str:
@@ -172,6 +175,7 @@ class _Stage:
     reported: bool = False                       # its StageFinished went out: never send another
     # step -> the sandboxed worker's answer to a bundle request that is still out
     bundles: dict[int, asyncio.Future] = field(default_factory=dict)
+    settled: int = 0                             # last step the worker was told is settled
 
     def matches(self, job_id: str, epoch: int) -> bool:
         return self.asg.job_id == job_id and self.asg.epoch == epoch
@@ -209,7 +213,13 @@ class Daemon:
         self._conn = None                           # the open connection, from its first moment
         self._send_lock = asyncio.Lock()
         self._stage: Optional[_Stage] = None
+        self._ended: Optional[_Stage] = None        # the last stage that ended: it may still be asked
         self._stage_lock = asyncio.Lock()
+        # Step reports the coordinator has not acknowledged, by sequence number. Until it has
+        # one it has not decided whether to sample that step, so the step's bundle is kept.
+        self._unsettled: dict[int, tuple[str, int, int]] = {}
+        self._asked: set[tuple[str, int, int]] = set()   # (job, epoch, step) sampled so far
+        self._uploads = 0                           # sampled steps being saved and uploaded
         self._tasks: set[asyncio.Task] = set()
         self._stop = asyncio.Event()
         self._stopping = False                      # shutdown started; no new stages
@@ -249,7 +259,7 @@ class Daemon:
     def _release(self, stage: _Stage) -> None:
         """``stage`` ended; forget it unless a newer stage has already replaced it."""
         if self._stage is stage:
-            self._stage = None
+            self._stage, self._ended = None, stage
             self._set_status("idle", None, None)
 
     def _fetching(self) -> Optional[_Stage]:
@@ -271,15 +281,71 @@ class Daemon:
     async def send(self, msg: BaseModel) -> None:
         if self._reliable and is_sequenced(msg):
             msg = self._outbox.stamp(msg)  # kept until acknowledged, replayed after a reconnect
-        async with self._send_lock:
-            ws = self._ws  # read under the lock: a reconnect may have replaced or cleared it
-            if ws is None:
-                return
-            try:
-                await ws.send(dump(msg))
-            except (websockets.exceptions.ConnectionClosed, OSError) as e:
-                # The receive loop notices the closed socket and reconnects.
-                log.info("could not send %s: %s", type(msg).__name__, e)
+            if isinstance(msg, StepMetrics):
+                self._unsettled[msg.seq] = (msg.job_id, msg.epoch, msg.step)
+        try:
+            async with self._send_lock:
+                ws = self._ws  # read under the lock: a reconnect may have replaced or cleared it
+                if ws is None:
+                    return
+                try:
+                    await ws.send(dump(msg))
+                except (websockets.exceptions.ConnectionClosed, OSError) as e:
+                    # The receive loop notices the closed socket and reconnects.
+                    log.info("could not send %s: %s", type(msg).__name__, e)
+        finally:
+            if isinstance(msg, StepMetrics) and not self._reliable:
+                # No acknowledgements in this session: sent is all we will ever know.
+                self._settle({(msg.job_id, msg.epoch): msg.step})
+
+    def _acknowledged(self, upto: int) -> None:
+        """The coordinator acknowledged what we sent up to ``upto``. For a step report that
+        means it has decided whether to sample the step, and its request, if any, was sent
+        before the acknowledgement and so has reached us: bundles kept for the others can go.
+        (An acknowledgement, not a Welcome's ``last_seq``: that arrives ahead of the requests
+        the coordinator held back while we were away.)"""
+        self._outbox.ack(upto)
+        latest: dict[tuple[str, int], int] = {}
+        for seq in [q for q in self._unsettled if q <= upto]:
+            job_id, epoch, step = self._unsettled.pop(seq)
+            latest[job_id, epoch] = max(step, latest.get((job_id, epoch), 0))
+            self._discard_bundle(job_id, epoch, step)
+        self._settle(latest)
+
+    def _discard_bundle(self, job_id: str, epoch: int, step: int) -> None:
+        """Delete what a stage left on disk for a step the coordinator did not ask for."""
+        if (job_id, epoch, step) in self._asked:
+            return
+        with contextlib.suppress(OSError):
+            bundle_path(self.opt.paths.job_dir(job_id, epoch), step).unlink(missing_ok=True)
+
+    def _sweep_bundles(self, stage: _Stage) -> None:
+        """``stage``'s worker is gone. On its way out it left the steps it believed unreported
+        on disk; drop those the coordinator had in fact acknowledged and never asked for (the
+        rest go when their acknowledgement comes, see ``_acknowledged``)."""
+        asg = stage.asg
+        unread = {step for job_id, epoch, step in self._unsettled.values()
+                  if stage.matches(job_id, epoch)}
+        with contextlib.suppress(OSError):
+            for path in self.opt.paths.job_dir(asg.job_id, asg.epoch).glob("bundle_*.safetensors"):
+                step = path.stem.removeprefix("bundle_")
+                if step.isdigit() and int(step) not in unread:
+                    self._discard_bundle(asg.job_id, asg.epoch, int(step))
+
+    def _settle(self, latest: dict[tuple[str, int], int]) -> None:
+        """Tell the running stage which of its steps need not be kept any longer."""
+        stage = self._stage
+        if stage is None:
+            return
+        step = latest.get((stage.asg.job_id, stage.asg.epoch), 0)
+        if step <= stage.settled:
+            return
+        stage.settled = step
+        if stage.session is not None:
+            stage.session.settle(step)
+        elif stage.proc is not None and stage.proc.returncode is None and stage.proc.stdin is not None:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, RuntimeError):
+                stage.proc.stdin.write(json.dumps({"type": "settled", "step": step}).encode() + b"\n")
 
     async def run(self) -> None:
         opt = self.opt
@@ -387,12 +453,18 @@ class Daemon:
             # or of messages we were holding for it.
             if self._stage is not None:
                 await self._release_orphaned_stage()
+            for job_id, epoch, step in self._unsettled.values():
+                self._discard_bundle(job_id, epoch, step)     # it will never ask for these
+            self._unsettled.clear()
             self._outbox, self._inbox = Outbox(), Inbox()
         self._reliable, self._grace = welcome.session, welcome.reconnect_grace_s
         async with self._send_lock:
             # Replay before anything new can be sent, so the coordinator sees our
             # messages in order.
             if welcome.resumed:
+                # Only the outbox: the steps among these are not settled yet. The coordinator
+                # has read their reports, but what it asked for on reading them is still on
+                # its way (it replays that next); its first acknowledgement after settles them.
                 self._outbox.ack(welcome.last_seq)
                 pending = self._outbox.pending()
                 for m in pending:
@@ -405,7 +477,7 @@ class Daemon:
 
     async def _receive(self, msg) -> None:
         if isinstance(msg, Ack):
-            self._outbox.ack(msg.upto)
+            self._acknowledged(msg.upto)
             return
         seq = msg.seq if self._reliable else None
         if seq is not None and not self._inbox.accept(seq):
@@ -570,6 +642,10 @@ class Daemon:
                 log.exception("worker crashed")
             finally:
                 self._release(stage)
+                # Still reachable as the stage that just ended, but it holds nothing in memory
+                # any more: what it kept is on disk, and the model must not stay loaded for it.
+                session.runner = session.compute = None
+                self._sweep_bundles(stage)
 
         session.task = asyncio.create_task(_run())
 
@@ -659,6 +735,7 @@ class Daemon:
                 if not waiter.done():
                     waiter.set_result(False)     # the worker is gone, and its ring with it
             stage.bundles.clear()
+            self._sweep_bundles(stage)
             if not finished and self._stage is stage and not stage.reported:
                 # The worker died without reporting (crash, OOM kill): say so now rather
                 # than leave the coordinator waiting for a stall timeout.
@@ -740,9 +817,12 @@ class Daemon:
 
     async def _on_fetch(self, msg: VerifyFetch) -> None:
         dest = bundle_path(self.opt.paths.job_dir(msg.job_id, msg.epoch), msg.step)
-        stage = self._stage
+        self._asked.add((msg.job_id, msg.epoch, msg.step))
+        self._uploads += 1                       # until _send_bundle is through (see _flush)
         # Only the stage that ran the step holds its bundle; another job's ring must not answer.
-        held = stage if stage is not None and stage.matches(msg.job_id, msg.epoch) else None
+        # A stage that has just ended still does: its last steps are sampled as it winds down.
+        held = next((s for s in (self._stage, self._ended)
+                     if s is not None and s.matches(msg.job_id, msg.epoch)), None)
         if held is not None and held.proc is not None:
             # A sandboxed worker holds the ring. It is asked now, so the request is on its
             # pipe before whatever follows this message (a CancelStage, say) is handled, but
@@ -785,16 +865,19 @@ class Daemon:
     async def _send_bundle(self, msg: VerifyFetch, dest: Path,
                            save: Callable[[], Awaitable[bool]]) -> None:
         """Upload the bundle ``save`` puts at ``dest`` and tell the coordinator, also when
-        there is none."""
+        there is none. A stage that has stopped left its unreported steps at ``dest`` itself
+        (``StageCompute.release_ring``), so the file counts whoever wrote it."""
         error = None
         try:
-            if await save():
+            if await save() or await asyncio.to_thread(dest.is_file):
                 await asyncio.to_thread(self._upload, f"/verify/{msg.verify_id}/bundle", dest)
             else:
                 error = "bundle no longer held"
         except Exception as e:           # the coordinator must hear back, and the session must survive
             log.exception("verify bundle upload failed")
             error = f"bundle upload failed: {e}"
+        finally:
+            self._uploads -= 1
         await self.send(VerifyBundleReady(
             verify_id=msg.verify_id, job_id=msg.job_id, stage_idx=msg.stage_idx,
             step=msg.step, path=None if error else str(dest), error=error,
@@ -848,6 +931,7 @@ class Daemon:
                     await asyncio.wait_for(asyncio.shield(ended), timeout=self.opt.cfg.grace_period_s)
         # Whatever is current now, including a stage assigned while we drained.
         await self._cancel_stage(detail="agent shutting down")
+        await self._flush()
         self._stop.set()
         conn = self._conn or self._ws  # close it even mid-handshake, or run() never returns
         if conn is not None:
@@ -855,6 +939,18 @@ class Daemon:
                 await conn.close()
             except Exception:
                 pass
+
+    async def _flush(self) -> None:
+        """Before leaving: wait until the coordinator has acknowledged our step reports and the
+        sampled steps it asked for are uploaded. It samples a step on reading its report, so
+        an agent gone by then was asked for a step it could no longer hand over, and a Mac
+        that stopped contributing in good order lost its earnings for it."""
+        deadline = time.monotonic() + LEAVE_FLUSH_S
+        while time.monotonic() < deadline:
+            unread = self._ws is not None and bool(self._unsettled)
+            if not unread and not self._uploads:
+                return
+            await asyncio.sleep(0.05)
 
 
 async def start_daemon(opt: AgentOptions) -> None:
