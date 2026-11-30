@@ -13,6 +13,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from sqlmodel import select
 
 from accounts import GOOGLE_CLIENT_ID, fake_google, http_sign_in, id_token, sign_in
 from slashcompute.common.config import WELCOME_FLOPS, EngineConfig
@@ -217,6 +218,73 @@ def test_upgrading_ends_every_session_a_password_opened(tmp_path):
     assert auth.session_user(google) is not None            # only ever opened through Google
     assert auth.get_by_email("victim@lan.test").password_hash == ""
     assert auth.user_count() == 3                           # the accounts and what they hold stay
+
+
+def test_upgrading_before_google_sign_in_is_set_up_locks_nobody_out(tmp_path, monkeypatch):
+    """Ending the password sessions is only safe once there is another way in. A pool with no
+    Google client ID used to start, delete every session and refuse every sign-in: its members
+    and its admin were out for good, and the old version could not bring them back."""
+    monkeypatch.delenv("SLASHCOMPUTE_GOOGLE_CLIENT_ID")
+    db = Database(tmp_path / "coordinator.db")
+    user, session = _password_account(db, "admin@lan.test")
+
+    db = Database(tmp_path / "coordinator.db")              # upgraded, sign-in not set up yet
+    auth = Auth(db)
+    assert auth.session_user(session).id == user.id         # still signed in
+    assert auth.get_by_email("admin@lan.test").password_hash != ""
+
+    monkeypatch.setenv("SLASHCOMPUTE_GOOGLE_CLIENT_ID", GOOGLE_CLIENT_ID)
+    db = Database(tmp_path / "coordinator.db")              # the operator set it up: now it moves
+    auth = Auth(db)
+    assert auth.session_user(session) is None
+    assert auth.get_by_email("admin@lan.test").password_hash == ""
+    mine, _ = sign_in(auth, "admin@lan.test")               # and there is a way back in
+    assert mine.id == user.id
+
+
+ROLL_BACK = (
+    "UPDATE users SET password_hash = (SELECT password_hash FROM retired_passwords r "
+    "WHERE r.user_id = users.id) WHERE id IN (SELECT user_id FROM retired_passwords); "
+    "INSERT OR IGNORE INTO sessions (token_hash, user_id, created_at, expires_at) "
+    "SELECT token_hash, user_id, created_at, expires_at FROM retired_sessions;"
+)
+
+
+def test_what_the_upgrade_retires_is_kept_aside(tmp_path):
+    """Going back to the old version needs the hashes and sessions it had."""
+    path = tmp_path / "coordinator.db"
+    db = Database(path)
+    user, session = _password_account(db, "victim@lan.test")
+    _password_account(db, "g@lan.test", sub="sub-g", password_hash="google$abc")
+    Database(path)
+    Database(path)                                          # a later start changes nothing
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT user_id, password_hash FROM retired_passwords").fetchall() == [
+            (user.id, "210000$00ff$00ff")]
+        assert conn.execute("SELECT token_hash, user_id FROM retired_sessions").fetchall() == [
+            (auth_module._token_hash(session), user.id)]
+        conn.executescript(ROLL_BACK)                       # what docs/google-sign-in.md gives
+        assert conn.execute("SELECT password_hash FROM users WHERE id = ?", (user.id,)).fetchone() == (
+            "210000$00ff$00ff",)
+        assert conn.execute("SELECT user_id FROM sessions WHERE token_hash = ?",
+                            (auth_module._token_hash(session),)).fetchone() == (user.id,)
+
+
+def test_a_sign_in_overtaken_by_a_takeover_gets_no_session(core):
+    """Two sign-ins for one account, one of them its new owner's. The old holder's sign-in had
+    found the account before the takeover ended its sessions; issuing its session after that
+    left it signed in to an account that was no longer its own."""
+    fake_google(core.auth)
+    old, _ = sign_in(core.auth, "shared@lan.test", sub="old-holder")
+    found = core.auth._account_for({"sub": "old-holder", "email": "shared@lan.test"})
+    new, new_token = sign_in(core.auth, "shared@lan.test", sub="new-holder")   # lands in between
+    assert new.id == old.id == found.id
+    with pytest.raises(AuthError) as e:
+        core.auth._issue(found, sub="old-holder")
+    assert e.value.status == 409
+    with core.db.session() as s:
+        rows = s.exec(select(SessionRow).where(SessionRow.user_id == old.id)).all()
+    assert [r.token_hash for r in rows] == [auth_module._token_hash(new_token)]
 
 
 def test_a_pool_from_when_there_were_grants_opens_with_its_balances(tmp_path):
