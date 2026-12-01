@@ -23,7 +23,7 @@ const STATUS_TONE = {
 };
 
 const state = {
-  tab: "contributions",
+  tab: null,          // chosen by the first poll, unless the user picks one sooner
   ov: null,
   settings: null,
   saving: 0,          // saves queued or in flight
@@ -362,6 +362,8 @@ async function pollOnce() {
   }
   // The leaderboard comes from the coordinator: asked when a pool comes up, then now and then.
   if (status().coordinator_up && Date.now() - state.leadersAt > LEADERS_REFRESH_MS) loadLeaders();
+  // First run lands on the step that is still open: a pool comes before everything else.
+  if (!state.tab) showTab(status().coordinator_up ? "contributions" : "pool");
   render();
 }
 
@@ -448,7 +450,26 @@ function showTab(name) {
   $$(".view").forEach((v) => v.classList.toggle("is-on", v.id === `view-${name}`));
   $("#main").scrollTop = 0;
   if (document.scrollingElement) document.scrollingElement.scrollTop = 0;   // narrow windows scroll the page itself
+  renderNext();
   if (name === "llm" && status().coordinator_up) loadLlm().then(renderLlm);
+}
+
+// The one thing still standing between this Mac and the pool, or null once it is contributing.
+function nextStep() {
+  const st = status();
+  if (!state.ov || st.agent_running) return null;
+  return st.coordinator_up
+    ? { tab: "contributions", label: "Contribute this Mac" }
+    : { tab: "pool", label: "Set up a pool" };
+}
+
+function renderNext() {
+  const step = nextStep();
+  const next = $("#side-next");
+  next.hidden = !step || step.tab === state.tab;   // no button that leads to where you already are
+  if (!step) return;
+  next.dataset.tab = step.tab;
+  setText("#side-next", step.label);
 }
 
 // The pool on screen is ours only in host mode, not one left running from before joining another.
@@ -474,6 +495,7 @@ function renderSidebar() {
   // Set whether shown or hidden: it must never lag the Contributions pill.
   agent.textContent = !st.agent_running ? "Not contributing"
     : agentRestarting(st) ? "Restarting…" : st.agent_draining ? "Stopping…" : `Contributing · ${liveGpuPercent()}%`;
+  renderNext();
 }
 
 function renderAuth() {
@@ -494,8 +516,13 @@ function renderAuth() {
     setText("#auth-sub", state.user.admin ? "Admin on this pool" : state.user.email);
     return;
   }
+  // Accounts live on the pool: with none, say so instead of showing a button that cannot work.
+  const online = !!status().coordinator_up;
+  $("#auth-offline").hidden = online;
   const btn = $("#auth-google");
-  btn.disabled = !status().coordinator_up;
+  btn.hidden = !online;
+  btn.disabled = !online;
+  btn.className = `btn sm block ${nextStep() ? "ghost" : "primary"}`;   // one primary action in the sidebar
   btn.textContent = state.signingIn ? "Open the sign-in page again" : "Sign in with Google";
 }
 
@@ -541,6 +568,19 @@ function sparkline(svg, values) {
     + `<polyline points="${pts.join(" ")}" fill="none" stroke="#d6ff00" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
 }
 
+// What the contribute button really does while this Mac is idle, so its label can say so.
+function contributePlan() {
+  if (status().coordinator_up) return "start";
+  const mode = (state.settings || {}).mode;
+  return mode === "join" || mode === "public" ? "join-first" : "host";
+}
+
+const CONTRIBUTE_LABEL = {
+  start: "Start contributing",
+  host: "Host a pool and start contributing",
+  "join-first": "Join a pool first",
+};
+
 function renderContributions() {
   const st = status();
   const m = me();
@@ -581,8 +621,13 @@ function renderContributions() {
     const where = s.mode === "host" ? "hosted on this Mac"
       : s.mode === "public" ? (s.url || status().public_url || "public pool")
       : (s.url || "no address set yet");
+    const plan = contributePlan();
     setText("#c-state", "Not contributing");
-    setText("#c-detail", `Start to lend this Mac to the pool (${where}). It runs in the background.`);
+    setText("#c-detail", plan === "host"
+      ? `No pool is running yet. Starting here also hosts one on this Mac${st.lan_ip ? `, at ${st.lan_ip}` : ""}, for other Macs to join.`
+      : plan === "join-first"
+        ? "No pool connected yet. Join one from the Pool tab, then start contributing here."
+        : `Start to lend this Mac to the pool (${where}). It runs in the background.`);
   }
   const toggle = $("#c-toggle");
   if (draining) {
@@ -590,7 +635,7 @@ function renderContributions() {
     toggle.className = "btn block ghost";
     toggle.disabled = true;
   } else if (!state.busy.has("contribute")) {
-    toggle.textContent = running ? "Stop contributing" : "Start contributing";
+    toggle.textContent = running ? "Stop contributing" : CONTRIBUTE_LABEL[contributePlan()];
     toggle.className = `btn block ${running ? "ghost" : "primary"}`;
     toggle.disabled = !state.ov;
   }
@@ -1559,6 +1604,8 @@ const actions = {
     const st = status();
     if (st.agent_draining) return;   // already stopping: the agent exits on its own
     const running = !!st.agent_running;
+    const plan = contributePlan();
+    if (!running && plan === "join-first") return showTab("pool");   // nothing to lend to yet: the address goes there
     return withBusy("contribute", btn, running ? "Stopping…" : "Starting…", async () => {
       if (running) {
         await post("/api/stop-agent");
@@ -1570,6 +1617,7 @@ const actions = {
       const snap = await startWith({ contribute: true, training: true });
       if (isRestartNote(snap.last_error)) toast(snap.last_error);
       else if (snap.last_error) toast(snap.last_error, "bad");
+      else if (plan === "host") toast(`Hosting and contributing. Others can join at ${snap.lan_ip || "this Mac's address"}.`);
       else toast("Contributing. This Mac picks up work whenever the pool has some.");
     });
   },
@@ -1715,6 +1763,15 @@ document.addEventListener("click", async (e) => {
   if (d.cancel) {
     return withBusy(`cancel-${d.cancel}`, el, "Cancelling…", () => post(`/api/coord/jobs/${encodeURIComponent(d.cancel)}/cancel`));
   }
+});
+
+// Cmd/Ctrl+1–4 follow the numbers in the sidebar.
+document.addEventListener("keydown", (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+  const item = $$(".nav-item")[Number(e.key) - 1];
+  if (!item) return;
+  e.preventDefault();
+  showTab(item.dataset.tab);
 });
 
 // A slider mid-drag keeps the value under the thumb; polls sync it again once its change is saved.
