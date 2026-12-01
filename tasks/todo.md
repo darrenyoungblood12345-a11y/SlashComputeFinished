@@ -1,3 +1,48 @@
+# First-run path in the app (2026-11-30)
+
+Source: a design critique of the app window; its top issue was that a new user has no path.
+Base: SlashComputeFinished main at 48cb2e8. Branch: claude/impeccable-critique-cfc79d.
+Plan: `/Users/darren/.claude/plans/federated-finding-raccoon.md` (written against an older base, see below).
+
+- [x] Pool is tab 01 (Pool, Contributions, Usage, LLMs); Cmd/Ctrl+1–4 switch tabs
+- [x] The first poll picks the landing tab: Pool with no pool reachable, Contributions otherwise
+- [x] A next-step button in the sidebar status block: "Set up a pool", then "Contribute this Mac", hidden
+      once this Mac contributes, and never shown on the tab it leads to
+- [x] Sign in with Google is replaced by a reason line while no pool is reachable (it was a disabled
+      button); it is a quiet button while a next step shows, so the sidebar has one primary action
+- [x] The contribute button says when it will also host a pool, and in Join/Public mode with no pool
+      it opens the Pool tab instead of calling `/api/start`
+- [x] Top contributors' empty line no longer wraps one word per line (it sat in the 34 px rank column)
+- [x] Tests: nav order and no pre-selected view; a Node DOM test of landing, next step, sign-in and the
+      contribute button in each state
+- [ ] Rebuild + reinstall the app (the installed one still carries the old shell)
+- [ ] PR to SlashComputeFinished
+
+## Results
+
+Web tests: 82 passed (`tests/test_web.py`, `tests/test_web_inference.py`). The new DOM test fails against
+app.js at 48cb2e8. Full suite: 770 passed, 0 failed (769 at base, 1 new). `node --check` on app.js passes.
+
+Checked in Chromium at 1280×820 against the shell alone on a spare port with an empty home. With no
+pool (live): lands on Pool, Cmd+2 switches tabs, the reason line replaces sign-in, the contribute button
+reads "Host a pool and start contributing", the sidebar still fits without scrolling. With a pool up
+(the overview answer was changed in the page; no real pool was started): lands on Contributions,
+"Contribute this Mac" shows on other tabs, sign-in is quiet until this Mac contributes.
+
+Not verified: the installed app's own window (WKWebView), and the real "Host a pool and start
+contributing" call with its toast, which starts a coordinator on the LAN.
+
+The design detector reports the same 47 findings before and after (all small type, 10.5–11 px).
+
+## Decisions worth a second look
+
+- The work was first done on a worktree 151 commits behind main (it still had the Grants tab and the
+  password form) and then redone here. The critique that prompted it scored that older UI.
+- Below 760 px wide the sidebar status block is hidden, and the next-step button with it; the landing
+  tab and the contribute button's label still apply there.
+- The zero tiles on Contributions stay. With Pool as the landing tab the Host/Join/Public control is the
+  setup choice.
+
 # Hermes scan of 390278a: eight open major bugs (2026-11-30)
 
 Source: Hermes OS dashboard, Repos tab, SlashComputeFinished, scanned at main 390278a.
