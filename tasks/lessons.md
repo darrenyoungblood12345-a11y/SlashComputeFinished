@@ -70,3 +70,6 @@
   stored, under the same lock as the user's action (the sign-in callback against sign-out).
 - A default argument (`timeout=LEAVE_FLUSH_S`) is bound when the function is defined: a test that
   patches the constant changes nothing. Read the module value inside the function.
+- Before reviewing or changing anything in a fresh worktree (a design critique counts), run
+  `git fetch finished && git rev-list --count HEAD..finished/main`: this one was 151 commits behind, so the
+  critique scored a UI with a tab and a sign-in form that no longer exist, and the fix had to be redone.

@@ -95,6 +95,10 @@ def test_index_and_css(tmp_path):
         for tab in (b"contributions", b"usage", b"pool", b"llm"):
             assert b'data-tab="' + tab + b'"' in r.content
         assert b'data-tab="grants"' not in r.content and b'id="split"' not in r.content
+        # A pool comes before everything else, and the first poll picks the view: none is pre-selected.
+        nav = r.content[r.content.index(b'class="nav"'):r.content.index(b"</nav>")]
+        assert nav.index(b'data-tab="pool"') < nav.index(b'data-tab="contributions"')
+        assert b"is-on" not in nav and b'class="view is-on"' not in r.content
         assert b'id="leaders"' in r.content
         assert b'data-ink="signal"' in r.content
         assert b"/static/logo.png" in r.content
@@ -1057,6 +1061,42 @@ def test_sign_out_shows_the_sign_in_button_again(tmp_path):
                       $("#auth-google").textContent])"""},
     ])
     assert probes[1] == [None, 0, False, "Sign in with Google"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_first_run_lands_on_the_open_step_and_names_the_next_one(tmp_path):
+    """Nothing works without a pool, so that is where a new user lands. The sidebar names the next step
+    from every other tab, and no button promises what it cannot do: no sign-in without a pool, and the
+    contribute button says when it would also host one, or sends a joiner to the Pool tab instead."""
+    def overview(**status):
+        return {"/api/overview": {"status": {"mode": "host", "lan_ip": "192.168.1.20", **status},
+                                  "pool": {"online": False, "nodes": [], "jobs": [], "capacity": {}},
+                                  "me": {"flops": 0}}}
+
+    look = """[state.tab, $("#side-next").hidden, $("#side-next").textContent, $("#side-next").dataset.tab,
+               $("#c-toggle").textContent, $("#auth-google").hidden, $("#auth-offline").hidden,
+               $("#auth-google").className.includes("primary")]"""
+    starts = 'calls.filter((c) => c.path === "/api/start").length'
+    fresh, elsewhere, joiner, sent, pool_up, lending = _dom(tmp_path, [
+        {"routes": overview(), "probe": look},
+        {"routes": overview(), "run": 'showTab("contributions"); render()', "probe": look},
+        {"routes": overview(mode="join"), "run": "poll()", "probe": look},
+        {"routes": overview(mode="join"), "run": 'actions["toggle-contribute"]($("#c-toggle"))',
+         "probe": f"[state.tab, {starts}]"},
+        {"routes": overview(coordinator_up=True), "run": "poll()", "probe": look},
+        {"routes": overview(coordinator_up=True, agent_running=True), "run": "poll()", "probe": look},
+    ])
+    # No pool: land on Pool (so no button leads there), sign-in gives its reason instead of a dead button.
+    assert fresh == ["pool", True, "Set up a pool", "pool", "Host a pool and start contributing", True, False, False]
+    assert elsewhere[:4] == ["contributions", False, "Set up a pool", "pool"]
+    assert joiner[4] == "Join a pool first"
+    assert sent == ["pool", 0]                      # opens the Pool tab; nothing was started
+    # A pool, this Mac idle: lending it is the next step, and sign-in steps back to a quiet button.
+    assert pool_up == ["pool", False, "Contribute this Mac", "contributions", "Start contributing", False, True, False]
+    # Contributing: nothing left to point at, so sign-in is the sidebar's one primary action.
+    assert (lending[1], lending[4], lending[7]) == (True, "Stop contributing", True)
+    # A returning user with a pool already up starts on their numbers.
+    assert _dom(tmp_path, [{"routes": overview(coordinator_up=True), "probe": "state.tab"}]) == ["contributions"]
 
 
 def test_non_finite_settings_are_clamped_not_500(tmp_path):

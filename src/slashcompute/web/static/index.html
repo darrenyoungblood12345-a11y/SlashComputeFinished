@@ -19,14 +19,15 @@
       <p class="tagline">Pooled Macs for everyone</p>
 
       <nav class="nav" role="tablist" aria-label="Sections">
-        <button class="nav-item is-on" data-tab="contributions" role="tab"><span class="num">01</span>Contributions</button>
-        <button class="nav-item" data-tab="usage" role="tab"><span class="num">02</span>Usage</button>
-        <button class="nav-item" data-tab="pool" role="tab"><span class="num">03</span>Pool</button>
-        <button class="nav-item" data-tab="llm" role="tab"><span class="num">04</span>LLMs</button>
+        <button class="nav-item" data-tab="pool" role="tab" aria-keyshortcuts="Meta+1 Control+1"><span class="num">01</span>Pool</button>
+        <button class="nav-item" data-tab="contributions" role="tab" aria-keyshortcuts="Meta+2 Control+2"><span class="num">02</span>Contributions</button>
+        <button class="nav-item" data-tab="usage" role="tab" aria-keyshortcuts="Meta+3 Control+3"><span class="num">03</span>Usage</button>
+        <button class="nav-item" data-tab="llm" role="tab" aria-keyshortcuts="Meta+4 Control+4"><span class="num">04</span>LLMs</button>
       </nav>
 
       <div class="side-account" id="acct">
         <div id="auth-gate">
+          <p class="side-note" id="auth-offline" hidden>Accounts live on a pool. Host or join one to sign in.</p>
           <button type="button" class="btn primary sm block" id="auth-google" data-act="google-sign-in">Sign in with Google</button>
           <p class="msg" id="auth-msg"></p>
         </div>
@@ -46,12 +47,13 @@
         <div class="side-row"><i class="sq" id="side-dot"></i><b id="side-title">Offline</b></div>
         <p id="side-sub">No pool running</p>
         <span class="tag ok" id="side-agent" hidden></span>
+        <button type="button" class="btn primary sm block" id="side-next" hidden></button>
       </div>
     </aside>
 
     <main class="main" id="main">
       <!-- ============================================================ CONTRIBUTIONS -->
-      <section class="view is-on" id="view-contributions">
+      <section class="view" id="view-contributions">
         <header class="view-head">
           <div>
             <h1>Contributions</h1>
