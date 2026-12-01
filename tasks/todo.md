@@ -1,3 +1,68 @@
+# Harden pass in the app (2026-12-01)
+
+Source: the re-run design critique of the current UI (23/40), its three resilience issues.
+Base: the tip of PR #9's branch (first-run path), since both touch the same files.
+Plan: `/Users/darren/.claude/plans/federated-finding-raccoon.md`.
+
+Keyboard access
+- [x] File pickers are real buttons (were labels around a hidden input, unreachable by Tab)
+- [x] `#l-pick` is `disabled`, not a class
+- [x] Focus ring shows on the selected nav item and segment (carbon on the signal and paper fills)
+- [x] Nav is a nav with `aria-current`; segmented controls are groups with `aria-pressed`
+- [x] Messages announce (`role="status"`); job bars are progress bars; terms box scrolls by keyboard
+- [x] The status square stops pulsing under reduced motion
+
+Lost service and errors
+- [x] A failed poll keeps the last overview on screen (`state.stale`); `state.ov` stays null, so every
+      existing "nothing may start" gate still holds
+- [x] One banner at the top of the main area on every tab: lost service, or the last error (dismissable)
+- [x] Error toasts stay until dismissed (button or Esc)
+
+Guardrails
+- [x] Stop pool asks first when Macs or unfinished jobs are on a pool hosted here
+- [x] Cancel on a job asks first
+- [x] Hosting is a state line ("Hosting" / "Not hosting"); Start hosting hides while hosting; Stop pool
+      takes the danger style while a pool is hosted here
+- [x] The address shown and copied includes the port
+- [x] "Closing this window leaves the pool running" and the firewall line are body-size text
+
+- [x] Tests, browser check, detector
+- [ ] Rebuild + reinstall the app
+- [x] Committed on `claude/harden-app-shell`, stacked on PR #9's branch (not pushed)
+
+## Results
+
+Full suite: 774 passed, 0 failed (770 before, 4 new). Web tests: 86 passed (82 before; 4 new, 1 updated). The four new tests and the
+updated hosting test fail against app.js at 8bdf4b2.
+
+Checked in Chromium at 1280×820 against the shell alone on a spare port with an empty home:
+- Tab from the Model field lands on "Choose file", and Enter calls the file input's click.
+- The focus ring on the selected nav item and segment computes to carbon on its fill.
+- The shell was stopped for real: the banner appeared with the time of the last answer, the sidebar
+  read "No connection", Start hosting was disabled; after a restart the banner cleared by itself.
+- With a hosted pool simulated in the page (no real pool started): figures stayed on screen when the
+  overview began failing; "Hosting" state line, Start hosting hidden, Stop pool in the danger style;
+  Stop pool and Cancel each asked, sent nothing when declined, and Cancel posted once when confirmed;
+  the last error showed on the Contributions tab and stayed dismissed across polls; an error toast was
+  still up after 7 s and closed on its button and on Esc; an ordinary toast left after 3.5 s.
+
+Not verified: the native file dialog opening from the new buttons in the real WKWebView window (the
+test replaced the input's click to avoid opening a dialog), VoiceOver output, and Cancel's confirm in
+the Node harness (its document listeners are stubs, so that one was checked in the browser only).
+
+Detector: 47 before, 46 after. One 11 px hint became body text. The new "Dismiss" buttons first used
+the 10.5 px small-button size and were flagged; they now use the full button type size (11.5 px) with
+compact padding, and add no finding.
+
+## Decisions worth a second look
+
+- The stale overview is kept apart from `state.ov` rather than behind a "lost" flag: tests and gates
+  that read `state.ov` as "what the shell says now" stay true.
+- While the shell is away only the start/stop buttons that were already gated are disabled. Submit job,
+  Send and the model buttons stay enabled and fail with an error if pressed.
+- Stop pool with nobody on the pool does not ask. Clear chat still does not ask.
+- Left out on purpose: terms in the main area, a live region on the chat log, an error history.
+
 # First-run path in the app (2026-11-30)
 
 Source: a design critique of the app window; its top issue was that a new user has no path.

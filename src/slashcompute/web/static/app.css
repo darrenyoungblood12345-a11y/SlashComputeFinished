@@ -177,6 +177,7 @@ body {
 .nav-item:hover { background: #1f1f1f; color: var(--paper); }
 .nav-item:focus-visible { outline: 2px solid var(--sig); outline-offset: -2px; }
 .nav-item.is-on { background: var(--sig); color: var(--carbon); }
+.nav-item.is-on:focus-visible { outline-color: var(--carbon); }   /* the signal ring would vanish on its own fill */
 .nav-item.is-on .num { color: var(--carbon); }
 
 .side-account {
@@ -196,7 +197,8 @@ body {
   max-height: 140px;
   overflow-y: auto;
   color: var(--warm);
-  font-size: 10.5px;
+  font-size: 12px;
+  line-height: 1.45;
   white-space: pre-wrap;
 }
 
@@ -348,7 +350,9 @@ body {
 .hot { color: var(--hot); }
 .muted { color: var(--warm); margin: 0; }
 .hint { color: var(--dim); font-size: 11px; margin: 8px 0 0; }
-.foot { color: #3d3d3b; font-size: 11px; margin: 4px 0 0; }
+/* Something the user should not miss, at body size. */
+.fact { margin: 16px 0 0; }
+.view > .fact { margin: 0 0 20px; color: #3d3d3b; max-width: 64ch; }
 .empty { color: var(--dim); margin: 0; padding: 6px 0; }
 
 .spark { display: none; }
@@ -378,6 +382,7 @@ body {
 .sq.live { animation: pulse 1.6s ease-in-out infinite; }
 
 @keyframes pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .sq.live { animation: none; } }
 
 .bar { height: 6px; background: var(--line); }
 .bar i { display: block; height: 100%; background: var(--sig); }
@@ -519,6 +524,7 @@ input[type="range"]::-webkit-slider-thumb {
 .seg button:hover { color: var(--paper); }
 .seg button:focus-visible { outline: 2px solid var(--sig); outline-offset: -2px; }
 .seg button.is-on { background: var(--paper); color: var(--carbon); }
+.seg button.is-on:focus-visible { outline-color: var(--carbon); }
 
 /* ------------------------------------------------------------ contributions */
 
@@ -615,11 +621,25 @@ input[type="range"]::-webkit-slider-thumb {
 #l-upbar { margin-top: 10px; }
 #view-llm .seg { margin-top: 6px; }
 #view-llm .list { margin-bottom: 16px; }
-#l-pick.is-disabled { opacity: 0.4; pointer-events: none; }
 
 /* ------------------------------------------------------------ pool */
 
-.banner { background: var(--hot); color: var(--carbon); padding: 12px 16px; margin-bottom: 16px; }
+/* Above every view, and still there when the view is scrolled. */
+.banner {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  max-width: 1480px;
+  background: var(--hot);
+  color: var(--carbon);
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+.banner p { margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.banner .btn { flex: none; padding: 6px 10px; }   /* compact, at the full button type size */
 /* News, not a failure: "Restarting the training agent after the current step finishes…" */
 .banner.info { background: var(--slab-2); color: var(--paper); box-shadow: inset 4px 0 0 var(--sig); }
 
@@ -678,6 +698,9 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .toast i { width: 8px; height: 8px; flex: none; background: var(--sig); }
+.toast span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast .btn { display: none; flex: none; padding: 6px 10px; }
+.toast.bad .btn { display: block; }   /* an error waits to be dismissed; the rest leave on their own */
 .toast.bad { box-shadow: inset 4px 0 0 var(--hot), 0 14px 26px rgba(20, 20, 20, 0.3); }
 .toast.bad i { background: var(--hot); }
 

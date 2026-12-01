@@ -17,6 +17,7 @@ const MAX_UPLOAD_GIB = 64;          // the shell refuses a bigger GGUF: no Mac p
 const RATE_WINDOW = 5;          // polls averaged into the "now" rate
 const OUTDATED_COORDINATOR = "This pool's coordinator has no LLM inference: it runs an older /compute. "
   + "Ask whoever hosts it to update and restart it, or host a pool on this Mac.";
+const UNFINISHED = ["queued", "starting", "running", "recovering"];
 const STATUS_TONE = {
   running: "ok", completed: "line", starting: "line", queued: "warn", recovering: "warn",
   failed: "hot", cancelled: "",
@@ -25,6 +26,9 @@ const STATUS_TONE = {
 const state = {
   tab: null,          // chosen by the first poll, unless the user picks one sooner
   ov: null,
+  stale: null,        // the last overview, kept on screen while the shell is not answering
+  seenAt: 0,          // when the shell last answered
+  dismissed: "",      // the launcher error the user closed; it comes back only as a different one
   settings: null,
   saving: 0,          // saves queued or in flight
   settingsVersion: 0, // bumped when a save starts: a poll begun earlier may not overwrite it
@@ -165,6 +169,8 @@ function fmtBytes(n) {
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const shortModel = (m) => String(m || "").split("/").pop();
 const modelLabel = (m) => shortModel(m).replace(/-Instruct-4bit$/, "").replace(/-/g, " ");
+// A chosen segment: the class paints it, the attribute says it.
+const press = (b, on) => { b.classList.toggle("is-on", on); b.setAttribute("aria-pressed", on ? "true" : "false"); };
 const setText = (sel, text) => { const el = $(sel); if (el && el.textContent !== text) el.textContent = text; };
 
 function setTag(sel, text, tone) {
@@ -216,25 +222,39 @@ function syncMemSlider(el, out, saved, autoGb) {
   out.textContent = memLabel(Number(el.value), autoGb);
 }
 
+function hideToast() {
+  window.clearTimeout(toast.timer);
+  $("#toast").hidden = true;
+}
+
 function toast(text, tone = "ok") {
   const el = $("#toast");
+  const bad = tone === "bad";
   el.querySelector("span").textContent = text;
-  el.className = `toast ${tone === "bad" ? "bad" : ""}`.trim();
+  el.className = `toast ${bad ? "bad" : ""}`.trim();
+  el.setAttribute("role", bad ? "alert" : "status");
   el.hidden = false;
   window.clearTimeout(toast.timer);
-  toast.timer = window.setTimeout(() => { el.hidden = true; }, tone === "bad" ? 6000 : 3500);
+  // An error stays until it is dismissed: it often names a file or a fix worth reading twice.
+  toast.timer = bad ? null : window.setTimeout(hideToast, 3500);
 }
 
 // ------------------------------------------------------------ derived values
 
-const status = () => (state.ov && state.ov.status) || {};
+// state.ov is what the shell says now, and null while it is not answering: nothing may start then.
+// What it last said stays on screen meanwhile, so the views read whichever of the two there is.
+const shown = () => state.ov || state.stale;
+const lost = () => !state.ov && state.pollApplied > 0;
+const status = () => (shown() && shown().status) || {};
 // A build that runs beside another /compute has its own ports and data folder: the shell says
 // which, and the hints below name them (an older shell says nothing, so the usual ones).
 const coordinatorPort = () => status().coordinator_port ?? 8765;
 const dataPort = () => status().data_port ?? 9700;
 const appHome = () => status().home || "~/.slashcompute";
-const pool = () => (state.ov && state.ov.pool) || { online: false, nodes: [], jobs: [], capacity: {} };
-const me = () => (state.ov && state.ov.me) || { flops: 0 };
+// What another Mac types to join a pool hosted here: the port too, since a build may use its own.
+const joinAddress = (st = status()) => (st.lan_ip ? `${st.lan_ip}:${coordinatorPort()}` : "");
+const pool = () => (shown() && shown().pool) || { online: false, nodes: [], jobs: [], capacity: {} };
+const me = () => (shown() && shown().me) || { flops: 0 };
 // The share the running agent actually uses; a slider move only saves the next one.
 const liveGpuPercent = () => status().agent_gpu_percent
   ?? (me().node || {}).gpu_percent ?? (state.settings || {}).gpu_percent ?? 0;
@@ -346,6 +366,8 @@ async function pollOnce() {
       state.credits = null;
     }
     state.ov = ov;
+    state.stale = null;
+    state.seenAt = Date.now();
     applySettings(ov.status, version);
     if (ov.status && ov.status.coordinator_up) {
       await loadAuth();
@@ -357,11 +379,13 @@ async function pollOnce() {
   } catch (e) {
     if (seq < state.pollApplied) return;
     state.pollApplied = seq;
+    // No answer from the shell. What it last said stays on screen, marked as old: zeros would read
+    // as "nothing has happened yet" while this Mac may well still be lending.
+    state.stale = shown();
     state.ov = null;
-    dropPool();
   }
   // The leaderboard comes from the coordinator: asked when a pool comes up, then now and then.
-  if (status().coordinator_up && Date.now() - state.leadersAt > LEADERS_REFRESH_MS) loadLeaders();
+  if (state.ov && status().coordinator_up && Date.now() - state.leadersAt > LEADERS_REFRESH_MS) loadLeaders();
   // First run lands on the step that is still open: a pool comes before everything else.
   if (!state.tab) showTab(status().coordinator_up ? "contributions" : "pool");
   render();
@@ -422,6 +446,7 @@ function currentRate() {
 
 function render() {
   renderGate();
+  renderBanner();
   renderSidebar();
   renderAuth();
   renderContributions();
@@ -445,13 +470,14 @@ function showTab(name) {
   $$(".nav-item").forEach((b) => {
     const on = b.dataset.tab === name;
     b.classList.toggle("is-on", on);
-    b.setAttribute("aria-selected", on ? "true" : "false");
+    if (on) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
   });
   $$(".view").forEach((v) => v.classList.toggle("is-on", v.id === `view-${name}`));
   $("#main").scrollTop = 0;
   if (document.scrollingElement) document.scrollingElement.scrollTop = 0;   // narrow windows scroll the page itself
   renderNext();
-  if (name === "llm" && status().coordinator_up) loadLlm().then(renderLlm);
+  if (name === "llm" && state.ov && status().coordinator_up) loadLlm().then(renderLlm);
 }
 
 // The one thing still standing between this Mac and the pool, or null once it is contributing.
@@ -474,6 +500,36 @@ function renderNext() {
 
 // The pool on screen is ours only in host mode, not one left running from before joining another.
 const hostingHere = (st) => (state.settings || {}).mode === "host" && st.coordinator_pid != null;
+
+// One banner above every view: the shell gone quiet, or the launcher's last error.
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function bannerNote() {
+  if (lost()) {
+    const old = state.stale
+      ? ` These figures are from ${clock(state.seenAt)}, and anything this Mac was lending may still be running.` : "";
+    return { text: `The /compute service on this Mac is not answering.${old} Retrying; if this stays, quit and reopen /compute.`,
+      tone: "bad", fixed: true };
+  }
+  const err = status().last_error || "";
+  if (!err || err === state.dismissed) return null;
+  return { text: err, tone: isRestartNote(err) ? "info" : "bad" };
+}
+
+function renderBanner() {
+  if (state.ov && !status().last_error) state.dismissed = "";   // the same error later is news again
+  const note = bannerNote();
+  const banner = $("#app-banner");
+  banner.hidden = !note;
+  if (!note) return;
+  const info = note.tone === "info";
+  banner.className = `banner ${info ? "info" : ""}`.trim();
+  banner.setAttribute("role", info ? "status" : "alert");
+  setText("#app-banner-text", note.text);
+  const close = $("#app-banner-x");
+  close.hidden = !!note.fixed;   // nothing to dismiss while the shell is away: it clears itself
+  close.className = `btn ghost ${info ? "" : "dark"}`.trim();
+}
 
 function renderSidebar() {
   const st = status();
@@ -624,7 +680,7 @@ function renderContributions() {
     const plan = contributePlan();
     setText("#c-state", "Not contributing");
     setText("#c-detail", plan === "host"
-      ? `No pool is running yet. Starting here also hosts one on this Mac${st.lan_ip ? `, at ${st.lan_ip}` : ""}, for other Macs to join.`
+      ? `No pool is running yet. Starting here also hosts one on this Mac${joinAddress(st) ? `, at ${joinAddress(st)}` : ""}, for other Macs to join.`
       : plan === "join-first"
         ? "No pool connected yet. Join one from the Pool tab, then start contributing here."
         : `Start to lend this Mac to the pool (${where}). It runs in the background.`);
@@ -760,7 +816,7 @@ function jobCard(j) {
     ? `<button type="button" class="btn ghost sm" data-cancel="${esc(j.id)}">Cancel</button>` : "";
   return `<div class="job ${cls}">
     <div class="job-top"><b>${esc(modelLabel(j.model))}</b><span class="tag ${STATUS_TONE[status] || ""}">${esc(status)}</span>${cancel}</div>
-    <div class="bar ${status === "completed" ? "done" : ""}"><i></i></div>
+    <div class="bar ${status === "completed" ? "done" : ""}" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>
     <p class="meta"></p><div class="notes"></div>
   </div>`;
 }
@@ -774,6 +830,7 @@ function patchJob(card, j) {
   if (j.stages && j.stages.length) meta.push(plural(j.stages.length, "Mac"));
   meta.push(String(j.id).slice(0, 8));
   card.querySelector(".bar i").style.width = `${(Number(j.progress) * 100).toFixed(1)}%`;
+  card.querySelector(".bar").setAttribute("aria-valuenow", String(Math.round(Number(j.progress) * 100) || 0));
   card.querySelector(".meta").textContent = meta.join(" · ");
   const notes = card.querySelector(".notes");
   const html = jobNotes(j, status);
@@ -815,7 +872,7 @@ function leaderRows() {
     flops: Number(r.lifetime_earned) || 0,
     is_me: !!myId && r.user_id === myId,
   }));
-  return accounts.length ? accounts : ((state.ov && state.ov.leaderboard) || []);
+  return accounts.length ? accounts : ((shown() && shown().leaderboard) || []);
 }
 
 function renderLeaders() {
@@ -839,11 +896,11 @@ function renderPool() {
   const st = status();
   const s = state.settings || {};
   const mode = s.mode === "join" || s.mode === "public" ? s.mode : "host";
-  $$("#p-mode button").forEach((b) => b.classList.toggle("is-on", b.dataset.mode === mode));
+  $$("#p-mode button").forEach((b) => press(b, b.dataset.mode === mode));
   $("#p-host").hidden = mode !== "host";
   $("#p-join").hidden = mode !== "join";
   $("#p-public").hidden = mode !== "public";
-  setText("#p-ip", st.lan_ip || "—");
+  setText("#p-ip", joinAddress(st) || "—");
   // An address being typed is left alone until Connect, or until what is stored matches it.
   const url = $("#url");
   url.placeholder = `192.168.1.10:${coordinatorPort()}`;
@@ -856,18 +913,17 @@ function renderPool() {
   if (state.dirty.publicUrl && pub.value.trim() === pubVal) state.dirty.publicUrl = false;
   if (!state.dirty.publicUrl && pub.value !== pubVal) pub.value = pubVal;
 
-  const banner = $("#p-banner");
-  banner.hidden = !st.last_error;
-  banner.textContent = st.last_error || "";
-  banner.className = `banner ${isRestartNote(st.last_error) ? "info" : ""}`.trim();
-
+  // A coordinator that failed (port taken, crashed) must leave Start hosting free for a retry.
+  const hosting = st.coordinator_pid != null && !(st.last_error && !st.coordinator_up);
+  setDot("#p-dot", hosting ? "ok" : "", hosting);
+  setText("#p-state", hosting ? "Hosting" : "Not hosting");
   if (!state.busy.has("pool")) {
-    // A coordinator that failed (port taken, crashed) must leave Start hosting free for a retry.
-    const hosting = st.coordinator_pid != null && !(st.last_error && !st.coordinator_up);
-    $("#p-start").textContent = hosting ? "Hosting" : "Start hosting";
-    $("#p-start").disabled = hosting || !state.ov;
+    // Hosting is the state line above, not a button that cannot be pressed.
+    $("#p-start").hidden = hosting;
+    $("#p-start").disabled = !state.ov;
     // Anything of ours still running (a coordinator process, the agent, the LLM node) can be stopped.
-    $("#p-stop").disabled = !(st.coordinator_up || st.agent_running || st.coordinator_pid != null || st.inference_running);
+    $("#p-stop").disabled = !state.ov || !(st.coordinator_up || st.agent_running || st.coordinator_pid != null || st.inference_running);
+    $("#p-stop").className = `btn ${st.coordinator_pid != null ? "danger" : "ghost"}`;
   }
 
   const job = st.agent_job_id ? ` · job ${String(st.agent_job_id).slice(0, 8)}` : "";
@@ -1078,7 +1134,7 @@ function renderLlm() {
     $("#l-upbar i").style.width = `${Math.round(up_.pct * 100)}%`;
     setText("#l-file-name", up_.processing ? `${up_.name} · processing on the pool…` : up_.name);
   }
-  $("#l-pick").classList.toggle("is-disabled", !!up_ || !up || unsupported);
+  $("#l-pick").disabled = !!up_ || !up || unsupported;
 
   setTag("#l-pipe-tag", pipe ? pipe.state : "None", pipe && pipe.state === "active" ? "ok" : "");
   const stopped = !pipe && (llmModel(l.model) || {}).status === "disabled";
@@ -1111,9 +1167,9 @@ function renderLlm() {
     : `Auto lends 75% of RAM minus 4 GB.${upTo()}`);
   const dir = $("#l-dir");
   if (document.activeElement !== dir && s.models_dir) dir.value = s.models_dir;
-  $$("#l-role button").forEach((b) => b.classList.toggle("is-on", (b.dataset.llmHead === "1") === (s.inference_head !== false)));
+  $$("#l-role button").forEach((b) => press(b, (b.dataset.llmHead === "1") === (s.inference_head !== false)));
   $("#l-transport-field").hidden = s.mode !== "host";   // the transport is the hosted pool's
-  $$("#l-transport-seg button").forEach((b) => b.classList.toggle("is-on", b.dataset.transport === (s.transport || "direct")));
+  $$("#l-transport-seg button").forEach((b) => press(b, b.dataset.transport === (s.transport || "direct")));
   const toggle = $("#l-toggle");
   if (!state.busy.has("llm")) {
     toggle.textContent = running ? "Stop serving" : "Start serving";
@@ -1550,7 +1606,23 @@ function leaveHostedPool(what = "Connecting") {
     `${what} stops the pool hosted on this Mac. Macs that joined it lose their coordinator. Continue?`);
 }
 
+// Stopping takes the coordinator from every Mac that joined: say who is on it, and ask. With nobody
+// on it (or no pool of ours) there is nothing to lose, so no question.
+function stopPoolQuestion() {
+  const st = status();
+  if (st.coordinator_pid == null) return "";
+  const macs = Number(st.nodes) || 0;
+  const jobs = pool().jobs.filter((j) => UNFINISHED.includes(String(j.status))).length;
+  const on = [macs && plural(macs, "Mac"), jobs && plural(jobs, "unfinished job")].filter(Boolean).join(" and ");
+  return on ? `Stop the pool hosted on this Mac? ${on} will be left without a coordinator.` : "";
+}
+
 const actions = {
+  "toast-close": hideToast,
+  "dismiss-error": () => {
+    state.dismissed = status().last_error || "";
+    renderBanner();
+  },
   "toggle-llm": (btn) => serveLlm(btn, !status().inference_running),
   "llm-serve": (btn) => serveLlm(btn, true),
   "llm-lend": (btn) => serveLlm(btn, true, { inference_memory_gb: Number(btn.dataset.gb) }),
@@ -1617,7 +1689,7 @@ const actions = {
       const snap = await startWith({ contribute: true, training: true });
       if (isRestartNote(snap.last_error)) toast(snap.last_error);
       else if (snap.last_error) toast(snap.last_error, "bad");
-      else if (plan === "host") toast(`Hosting and contributing. Others can join at ${snap.lan_ip || "this Mac's address"}.`);
+      else if (plan === "host") toast(`Hosting and contributing. Others can join at ${joinAddress(snap) || "this Mac's address"}.`);
       else toast("Contributing. This Mac picks up work whenever the pool has some.");
     });
   },
@@ -1633,10 +1705,15 @@ const actions = {
     });
   },
 
-  "stop-pool": (btn) => withBusy("pool", btn, "Stopping…", async () => {
-    await post("/api/stop");
-    toast("Pool stopped.");
-  }),
+  "stop-pool": (btn) => {
+    if (state.busy.has("pool")) return;
+    const question = stopPoolQuestion();
+    if (question && !window.confirm(question)) return;
+    return withBusy("pool", btn, "Stopping…", async () => {
+      await post("/api/stop");
+      toast("Pool stopped.");
+    });
+  },
 
   connect: (btn) => {
     // Joining moves whatever this Mac lends to the new pool (and stops a pool hosted here).
@@ -1684,7 +1761,7 @@ const actions = {
   }),
 
   "copy-ip": async (btn) => {
-    const ip = status().lan_ip || "";
+    const ip = joinAddress();
     try {
       await navigator.clipboard.writeText(ip);
     } catch {
@@ -1739,6 +1816,7 @@ document.addEventListener("click", async (e) => {
   if (!el || el.disabled) return;
   const d = el.dataset;
   if (d.tab) return showTab(d.tab);
+  if (d.pick) return $(`#${d.pick}`).click();   // a real button in front of the hidden file input
   if (d.act && actions[d.act]) return actions[d.act](el);
   if (d.mode) {
     // One stored address serves Join and Public: a switch between them drops it, so the LAN address
@@ -1761,12 +1839,15 @@ document.addEventListener("click", async (e) => {
     return renderLlm();
   }
   if (d.cancel) {
+    if (state.busy.has(`cancel-${d.cancel}`)) return;
+    if (!window.confirm("Cancel this fine-tune? It stops on every Mac running it and cannot be resumed.")) return;
     return withBusy(`cancel-${d.cancel}`, el, "Cancelling…", () => post(`/api/coord/jobs/${encodeURIComponent(d.cancel)}/cancel`));
   }
 });
 
 // Cmd/Ctrl+1–4 follow the numbers in the sidebar.
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#toast").hidden) return hideToast();
   if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
   const item = $$(".nav-item")[Number(e.key) - 1];
   if (!item) return;
