@@ -18,21 +18,21 @@
       </div>
       <p class="tagline">Pooled Macs for everyone</p>
 
-      <nav class="nav" role="tablist" aria-label="Sections">
-        <button class="nav-item" data-tab="pool" role="tab" aria-keyshortcuts="Meta+1 Control+1"><span class="num">01</span>Pool</button>
-        <button class="nav-item" data-tab="contributions" role="tab" aria-keyshortcuts="Meta+2 Control+2"><span class="num">02</span>Contributions</button>
-        <button class="nav-item" data-tab="usage" role="tab" aria-keyshortcuts="Meta+3 Control+3"><span class="num">03</span>Usage</button>
-        <button class="nav-item" data-tab="llm" role="tab" aria-keyshortcuts="Meta+4 Control+4"><span class="num">04</span>LLMs</button>
+      <nav class="nav" aria-label="Sections">
+        <button class="nav-item" data-tab="pool" aria-keyshortcuts="Meta+1 Control+1"><span class="num">01</span>Pool</button>
+        <button class="nav-item" data-tab="contributions" aria-keyshortcuts="Meta+2 Control+2"><span class="num">02</span>Contributions</button>
+        <button class="nav-item" data-tab="usage" aria-keyshortcuts="Meta+3 Control+3"><span class="num">03</span>Usage</button>
+        <button class="nav-item" data-tab="llm" aria-keyshortcuts="Meta+4 Control+4"><span class="num">04</span>LLMs</button>
       </nav>
 
       <div class="side-account" id="acct">
         <div id="auth-gate">
           <p class="side-note" id="auth-offline" hidden>Accounts live on a pool. Host or join one to sign in.</p>
           <button type="button" class="btn primary sm block" id="auth-google" data-act="google-sign-in">Sign in with Google</button>
-          <p class="msg" id="auth-msg"></p>
+          <p class="msg" id="auth-msg" role="status"></p>
         </div>
         <div id="auth-terms" hidden>
-          <p class="terms-box" id="terms-text"></p>
+          <p class="terms-box" id="terms-text" tabindex="0" role="region" aria-label="Terms"></p>
           <button type="button" class="btn primary sm block" data-act="accept-terms">Accept terms</button>
           <button type="button" class="btn ghost sm block" data-act="logout">Sign out</button>
         </div>
@@ -52,6 +52,11 @@
     </aside>
 
     <main class="main" id="main">
+      <div class="banner" id="app-banner" hidden>
+        <p id="app-banner-text"></p>
+        <button type="button" class="btn ghost dark" id="app-banner-x" data-act="dismiss-error">Dismiss</button>
+      </div>
+
       <!-- ============================================================ CONTRIBUTIONS -->
       <section class="view" id="view-contributions">
         <header class="view-head">
@@ -144,9 +149,10 @@
             <form id="job-form" novalidate>
               <div class="field"><label for="model">Model</label><select id="model"></select></div>
               <div class="field">
-                <label>Dataset (.jsonl)</label>
+                <label for="dataset-pick">Dataset (.jsonl)</label>
                 <div class="file-row">
-                  <label class="btn ghost sm">Choose file<input type="file" id="dataset" accept=".jsonl,.json,application/json,text/plain" hidden></label>
+                  <button type="button" class="btn ghost sm" id="dataset-pick" data-pick="dataset">Choose file</button>
+                  <input type="file" id="dataset" accept=".jsonl,.json,application/json,text/plain" hidden>
                   <span class="muted" id="dataset-name">No file chosen</span>
                 </div>
                 <p class="hint">One JSON object per line: {"text": …} or {"prompt": …, "completion": …}.</p>
@@ -160,7 +166,7 @@
                 <input type="number" id="max_flops" min="1" value="50">
                 <p class="hint">Reserved from your credits before the job starts.</p>
               </div>
-              <p class="msg" id="job-msg"></p>
+              <p class="msg" id="job-msg" role="status"></p>
               <button type="submit" class="btn primary block" id="job-submit">Submit job</button>
               <button type="button" class="btn ghost sm" data-tab="pool" id="u-open-pool" hidden>Open Pool</button>
             </form>
@@ -180,18 +186,17 @@
             <h1>Pool</h1>
             <p>Host a pool on this Mac, join one on your network, or connect to a public pool.</p>
           </div>
-          <div class="seg" id="p-mode" role="tablist" aria-label="Pool mode">
+          <div class="seg" id="p-mode" role="group" aria-label="Pool mode">
             <button type="button" data-mode="host">Host pool</button>
             <button type="button" data-mode="join">Join pool</button>
             <button type="button" data-mode="public">Public pool</button>
           </div>
         </header>
 
-        <div class="banner" id="p-banner" hidden></div>
-
         <div class="grid two">
           <article class="card" id="p-host">
             <header class="card-head"><h2>Host a pool</h2></header>
+            <div class="state"><i class="sq" id="p-dot"></i><b id="p-state">Not hosting</b></div>
             <p class="muted">This Mac runs the coordinator. Other Macs join with the address below.</p>
             <div class="field">
               <label>This Mac's address</label>
@@ -201,7 +206,7 @@
               <button type="button" class="btn primary grow" id="p-start" data-act="host">Start hosting</button>
               <button type="button" class="btn ghost" id="p-stop" data-act="stop-pool">Stop pool</button>
             </div>
-            <p class="hint">Closing this window leaves the pool running.</p>
+            <p class="muted fact">Closing this window leaves the pool running.</p>
           </article>
 
           <article class="card" id="p-join" hidden>
@@ -231,11 +236,12 @@
           </article>
         </div>
 
+        <p class="fact" id="p-hint"></p>
+
         <article class="card">
           <header class="card-head"><h2>Macs in pool</h2><span class="tag" id="p-count">0</span></header>
           <div id="p-macs"></div>
         </article>
-        <p class="foot" id="p-hint"></p>
       </section>
 
       <!-- ============================================================ LLMS -->
@@ -264,8 +270,8 @@
               <div class="field"><label for="l-draft">Message</label>
                 <textarea id="l-draft" rows="3" placeholder="Ask the pool… (Enter sends, Shift+Enter for a new line)" spellcheck="false"></textarea>
               </div>
-              <p class="msg" id="l-msg"></p>
-              <div class="why" id="l-why" hidden>
+              <p class="msg" id="l-msg" role="status"></p>
+              <div class="why" id="l-why" role="status" hidden>
                 <p id="l-why-text"></p>
                 <button type="button" class="btn primary sm" id="l-why-act" hidden></button>
               </div>
@@ -282,13 +288,14 @@
             <header class="card-head"><h2>Models</h2><span class="tag" id="l-count">0</span></header>
             <div class="list" id="l-catalog"></div>
             <div class="field">
-              <label>Add a model (.gguf)</label>
+              <label for="l-pick">Add a model (.gguf)</label>
               <div class="file-row">
-                <label class="btn ghost sm" id="l-pick">Upload GGUF<input type="file" id="l-file" accept=".gguf" hidden></label>
+                <button type="button" class="btn ghost sm" id="l-pick" data-pick="l-file">Upload GGUF</button>
+                <input type="file" id="l-file" accept=".gguf" hidden>
                 <span class="muted" id="l-file-name">Sent to every Mac that can head it</span>
               </div>
               <div class="bar" id="l-upbar" hidden><i></i></div>
-              <p class="msg" id="l-upmsg"></p>
+              <p class="msg" id="l-upmsg" role="status"></p>
             </div>
           </article>
         </div>
@@ -310,15 +317,15 @@
             </div>
             <div class="field"><label for="l-dir">Models folder</label><input type="text" id="l-dir" value="~/models" spellcheck="false" autocomplete="off"></div>
             <div class="field">
-              <label>Role</label>
-              <div class="seg" id="l-role">
+              <label id="l-role-label">Role</label>
+              <div class="seg" id="l-role" role="group" aria-labelledby="l-role-label">
                 <button type="button" data-llm-head="1">Head or worker</button>
                 <button type="button" data-llm-head="0">Worker only</button>
               </div>
             </div>
             <div class="field" id="l-transport-field">
-              <label>Transport (host)</label>
-              <div class="seg" id="l-transport-seg">
+              <label id="l-transport-label">Transport (host)</label>
+              <div class="seg" id="l-transport-seg" role="group" aria-labelledby="l-transport-label">
                 <button type="button" data-transport="direct">Direct · LAN</button>
                 <button type="button" data-transport="relay">Relay · internet</button>
               </div>
@@ -331,7 +338,7 @@
     </main>
   </div>
 
-  <div class="toast" id="toast" role="status" hidden><i></i><span></span></div>
+  <div class="toast" id="toast" role="status" hidden><i></i><span></span><button type="button" class="btn ghost" data-act="toast-close">Dismiss</button></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

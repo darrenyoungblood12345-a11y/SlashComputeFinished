@@ -99,6 +99,12 @@ def test_index_and_css(tmp_path):
         nav = r.content[r.content.index(b'class="nav"'):r.content.index(b"</nav>")]
         assert nav.index(b'data-tab="pool"') < nav.index(b'data-tab="contributions"')
         assert b"is-on" not in nav and b'class="view is-on"' not in r.content
+        assert b"role=" not in nav   # sections of an app, not tabs: there are no tab panels or arrow keys
+        # A file picker is a button the Tab key reaches, in front of its hidden input.
+        assert b'<label class="btn' not in r.content
+        assert b'data-pick="dataset"' in r.content and b'data-pick="l-file"' in r.content
+        # One banner above every view: an error on the Pool tab alone goes unseen from the others.
+        assert r.content.index(b'id="app-banner"') < r.content.index(b'class="view"')
         assert b'id="leaders"' in r.content
         assert b'data-ink="signal"' in r.content
         assert b"/static/logo.png" in r.content
@@ -969,7 +975,7 @@ def test_start_hosting_stays_clickable_after_the_coordinator_fails(tmp_path):
     """A coordinator that died (its port was taken) must not leave Start hosting disabled."""
     def probe(st):
         return (f'state.settings = {{ mode: "host" }}; state.ov = {{ status: {json.dumps(st)} }}; '
-                'renderPool(); [$("#p-start").disabled, $("#p-start").textContent]')
+                'renderPool(); [$("#p-start").hidden, $("#p-start").disabled, $("#p-state").textContent]')
     port = "Port 8765 is already in use — quit the other /compute or coordinator, then Start hosting."
     cases = [
         {"coordinator_pid": 4001, "coordinator_up": True, "last_error": ""},
@@ -982,9 +988,9 @@ def test_start_hosting_stays_clickable_after_the_coordinator_fails(tmp_path):
     out = subprocess.run(["node", "-e", DOM_HARNESS, str(APP_JS), str(tmp_path / "phases.json")],
                          capture_output=True, text=True, timeout=30, check=True)
     hosting, failed, stale = [s["probe"] for s in json.loads(out.stdout.strip().splitlines()[-1])[1:]]
-    assert hosting == [True, "Hosting"]
-    assert failed == [False, "Start hosting"]
-    assert stale == [False, "Start hosting"]
+    assert hosting == [True, False, "Hosting"]   # a state line says so; no button that cannot be pressed
+    assert failed == [False, False, "Not hosting"]
+    assert stale == [False, False, "Not hosting"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
@@ -1097,6 +1103,101 @@ def test_first_run_lands_on_the_open_step_and_names_the_next_one(tmp_path):
     assert (lending[1], lending[4], lending[7]) == (True, "Stop contributing", True)
     # A returning user with a pool already up starts on their numbers.
     assert _dom(tmp_path, [{"routes": overview(coordinator_up=True), "probe": "state.tab"}]) == ["contributions"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_shell_that_stops_answering_keeps_the_last_figures_and_says_so(tmp_path):
+    """Zeros and "Not contributing" would read as nothing having happened while this Mac may still be
+    lending. The last figures stay, a banner on every tab says how old they are, and nothing can be
+    started until the shell answers again."""
+    up = {"/api/overview": {"status": {"mode": "host", "coordinator_up": True, "coordinator_pid": 4001,
+                                       "agent_running": True, "nodes": 2},
+                            "pool": {"online": True, "nodes": [], "jobs": [], "capacity": {}},
+                            "me": {"flops": 5e12}}}
+    look = """[$("#app-banner").hidden, $("#app-banner-text").textContent, $("#c-flops").textContent,
+               $("#c-state").textContent, $("#side-title").textContent, $("#c-toggle").disabled,
+               $("#p-stop").disabled, $("#app-banner-x").hidden]"""
+    live, gone, back = _dom(tmp_path, [
+        {"routes": up, "probe": look},
+        {"routes": {}, "run": "poll()", "probe": look},
+        {"routes": up, "run": "poll()", "probe": look},
+    ])
+    assert live[0] is True and live[4] == "Hosting" and live[5] is False
+    assert live[2] != "0" and live[3].startswith("Contributing")
+    assert gone[0] is False and "not answering" in gone[1] and "These figures are from" in gone[1]
+    assert gone[2:4] == live[2:4]                   # the figures and the state are still the last ones
+    assert gone[4:] == ["No connection", True, True, True]   # nothing starts or stops; nothing to dismiss
+    assert back[0] is True and back[2:7] == live[2:7] and live[6] is False
+    # Never answered at all: the same banner, without figures to date.
+    (never,) = _dom(tmp_path, [{"routes": {}, "probe": look}])
+    assert never[0] is False and "not answering" in never[1] and "figures" not in never[1]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_the_last_error_shows_above_every_view_until_dismissed(tmp_path):
+    def overview(error):
+        return {"/api/overview": {"status": {"mode": "host", "last_error": error},
+                                  "pool": {"online": False, "nodes": [], "jobs": [], "capacity": {}},
+                                  "me": {"flops": 0}}}
+    port = "Port 8765 is already in use."
+    look = '[$("#app-banner").hidden, $("#app-banner-text").textContent, $("#app-banner-x").hidden]'
+    shown, dismissed, cleared, again = _dom(tmp_path, [
+        {"routes": overview(port), "probe": look},
+        {"routes": overview(port), "run": 'actions["dismiss-error"](); poll()', "probe": look},
+        {"routes": overview(""), "run": "poll()", "probe": look},
+        {"routes": overview(port), "run": "poll()", "probe": look},
+    ])
+    assert shown == [False, port, False]
+    assert dismissed[0] is True          # and it stays closed across polls
+    assert cleared[0] is True
+    assert again == [False, port, False]   # the same error later is news again
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_stop_pool_asks_first_when_someone_is_on_it(tmp_path):
+    """Stop pool takes the coordinator from every Mac that joined. It names who is on the pool and asks;
+    with nobody on it there is nothing to lose and no question."""
+    def hosted(nodes, jobs):
+        return {"/api/overview": {"status": {"mode": "host", "coordinator_up": True, "coordinator_pid": 4001,
+                                             "nodes": nodes, "jobs": len(jobs)},
+                                  "pool": {"online": True, "nodes": [], "jobs": jobs, "capacity": {}},
+                                  "me": {"flops": 0}},
+                "/api/stop": {}}
+
+    def stop(answer):
+        return ('calls.length = 0; globalThis.asked = []; '
+                f'window.confirm = (q) => {{ asked.push(q); return {json.dumps(answer)}; }}; '
+                'actions["stop-pool"]($("#p-stop"))')
+
+    stops = '[asked, calls.filter((c) => c.path === "/api/stop").length]'
+    busy = hosted(3, [{"id": "a", "model": "m", "status": "running"},
+                      {"id": "b", "model": "m", "status": "completed"}])
+    empty = hosted(0, [])
+    declined, confirmed, _, unasked = _dom(tmp_path, [
+        {"routes": busy},
+        {"routes": busy, "run": stop(False), "probe": stops},
+        {"routes": busy, "run": stop(True), "probe": stops},
+        {"routes": empty, "run": "poll()"},
+        {"routes": empty, "run": stop(False), "probe": stops},
+    ])[1:]
+    question = "Stop the pool hosted on this Mac? 3 Macs and 1 unfinished job will be left without a coordinator."
+    assert declined == [[question], 0]
+    assert confirmed == [[question], 1]
+    assert unasked == [[], 1]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_an_error_toast_stays_until_dismissed(tmp_path):
+    """An error often names a log file or a fix: it must not vanish while it is being read."""
+    run = ('globalThis.timers = []; window.setTimeout = (fn, ms) => { timers.push(ms); return timers.length; }; '
+           'toast("Saved."); toast("The LLM node did not start: see the log.", "bad")')
+    shown, closed = _dom(tmp_path, [
+        {"routes": {}},
+        {"routes": {}, "run": run, "probe": '[timers, $("#toast").hidden, $("#toast").className]'},
+        {"routes": {}, "run": 'actions["toast-close"]()', "probe": '$("#toast").hidden'},
+    ])[1:]
+    assert shown == [[3500], False, "toast bad"]   # only the ordinary toast set a timer
+    assert closed is True
 
 
 def test_non_finite_settings_are_clamped_not_500(tmp_path):
