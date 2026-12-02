@@ -30,7 +30,9 @@ A sampled step is paid only if its replay passed:
   Nobody is blamed, but the sampled step went unchecked, so it alone is not paid.
 
 A verdict and what it costs are written in one transaction (``_finish``), and a hold is never
-paid while a failed replay of it is on record (``settle_holds``).
+paid while a failed replay of it is on record (``settle_holds``). A hold is kept step by step,
+so each step is paid or returned once, whatever order its checks end in: a step a refusal has
+already returned is not taken again out of steps earned since.
 """
 
 from __future__ import annotations
@@ -118,8 +120,10 @@ class VerificationManager:
                 rel_error: float | None = None, *, take: str | None = None) -> float:
         """Record how a check ended and, in the same transaction, what that costs the node it
         was a check of. ``take`` is what the node loses of its hold for the epoch: ``"step"``
-        the sampled step, ``"so_far"`` everything held up to now, ``"all"`` the same with the
-        hold closed, so it earns nothing more in that epoch. Returns the FLOPs taken back.
+        the sampled step if it is still held, ``"so_far"`` every step held up to now,
+        ``"all"`` the same with the hold closed, so it earns nothing more in that epoch. Each
+        step goes back at most once, so a step already taken is never taken again out of what
+        was earned since. Returns the FLOPs taken back.
 
         One transaction, because a failed verdict written on its own and followed by a crash
         left a hold that looked payable after the restart."""
@@ -143,12 +147,12 @@ class VerificationManager:
 
         amount = 0.0
         if take is not None and v.job_id is not None:
-            flops = None
             if take == "step":
-                step = core.ledger.find_step(v.job_id, v.epoch, v.stage_idx, v.step)
-                flops = step.billed_flops if step else 0.0
-            amount = core.credits.forfeit_hold(v.job_id, v.epoch, v.target_node_id, flops,
-                                               close=take == "all", also=record)
+                amount = core.credits.forfeit_step(v.job_id, v.epoch, v.target_node_id,
+                                                   v.stage_idx, v.step, also=record)
+            else:
+                amount = core.credits.forfeit_hold(v.job_id, v.epoch, v.target_node_id,
+                                                   close=take == "all", also=record)
             self._refund_if_over(v.job_id, amount)
         else:
             with core.db.session() as s:

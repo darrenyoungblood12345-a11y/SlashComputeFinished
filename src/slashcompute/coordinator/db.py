@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Optional
@@ -175,7 +176,7 @@ class JobAccount(SQLModel, table=True):
 class EarningHold(SQLModel, table=True):
     """What one node has been charged to a job in one epoch, kept back until the epoch's sampled
     checks are in. Not a balance: it becomes one when released, or goes back to the job when
-    forfeited."""
+    forfeited. Its totals are the sums of its steps (HeldStep)."""
 
     __tablename__ = "earning_holds"
     __table_args__ = (UniqueConstraint("job_id", "epoch", "node_id"),)
@@ -185,9 +186,28 @@ class EarningHold(SQLModel, table=True):
     node_id: str
     # Who is paid, fixed when the first step is held: a node can change hands later.
     owner_id: Optional[str] = Field(default=None, index=True)
-    flops: float = 0.0
-    forfeited_flops: float = 0.0
+    flops: float = 0.0             # its steps not forfeited: held, or paid once released
+    forfeited_flops: float = 0.0   # its steps returned to the job
     status: str = Field(default="held", index=True)  # held | released | forfeited
+    created_at: float = Field(default_factory=now)
+    resolved_at: Optional[float] = None
+
+
+class HeldStep(SQLModel, table=True):
+    """One training step of an EarningHold: what the job was charged for it, and whether that is
+    still held, paid or returned. A check acts on the steps it is about, so each step is paid or
+    returned once, whatever order the epoch's checks end in."""
+
+    __tablename__ = "held_steps"
+    __table_args__ = (UniqueConstraint("hold_id", "stage_idx", "step"),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    hold_id: int = Field(index=True)
+    # None only on a hold from before steps were kept whose steps did not add up to its totals
+    # (Database._split_open_holds): no check of a single step can reach that amount.
+    stage_idx: Optional[int] = None
+    step: Optional[int] = None
+    flops: float = 0.0
+    status: str = "held"  # held | released | forfeited
     created_at: float = Field(default_factory=now)
     resolved_at: Optional[float] = None
 
@@ -236,6 +256,9 @@ class Database:
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_credit_txns_welcome "
                 "ON credit_txns (user_id) WHERE kind = 'welcome'"
             )
+            # replay-refunds-already-forfeited-step-e8c2: an open hold from before held_steps
+            # is one total; give it its steps.
+            self._split_open_holds(conn)
             conn.commit()
 
     @staticmethod
@@ -282,6 +305,85 @@ class Database:
         log.warning("retired the passwords and sessions of %d account(s) from before Google "
                     "sign-in; each is taken over by the first Google sign-in with its email",
                     count)
+
+    @staticmethod
+    def _split_open_holds(conn) -> None:
+        """A hold used to be one total per job, epoch and node, so a check that ended late could
+        take its step back out of steps earned since. Each hold still open from then gets its
+        steps, rebuilt from what each was billed (``usage_records.billed_flops``) and the checks
+        of the node's steps that ended, in the order it happened: a refusal returned every step
+        held at that moment, a check without a verdict its own step, if still held.
+
+        That is kept only where it adds up to both of the hold's totals. Where it does not (steps
+        billed before ``billed_flops`` was kept, or a step already taken back twice), each total
+        becomes one row with no step: settling, a refusal and a failed check act on it as they
+        did, a check of one step finds nothing of it to take. So nothing is paid or returned
+        twice and nothing is lost; the price is that a step from before the upgrade whose check
+        then ends without a verdict is paid with the rest. Holds already settled are history and
+        stay as they are."""
+        holds = conn.exec_driver_sql(
+            "SELECT id, job_id, epoch, node_id, flops, forfeited_flops FROM earning_holds h "
+            "WHERE status = 'held' AND NOT EXISTS (SELECT 1 FROM held_steps WHERE hold_id = h.id)"
+        ).fetchall()
+        whole = 0
+        for hold_id, job_id, epoch, node_id, held, forfeited in holds:
+            steps = Database._rebuild_steps(conn, job_id, epoch, node_id, held, forfeited)
+            if steps is None:
+                whole += 1
+                steps = [(None, None, flops, status) for flops, status in
+                         ((held, "held"), (forfeited, "forfeited")) if flops > 0]
+            stamp = now()
+            for stage_idx, step, flops, status in steps:
+                conn.exec_driver_sql(
+                    "INSERT INTO held_steps (hold_id, stage_idx, step, flops, status, created_at, "
+                    "resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (hold_id, stage_idx, step, flops, status, stamp,
+                     None if status == "held" else stamp))
+        if len(holds) > whole:
+            log.info("gave %d open earning hold(s) their steps", len(holds) - whole)
+        if whole:
+            log.warning("%d open earning hold(s) did not add up to the steps billed to them and "
+                        "were kept whole: a check of one of their steps that ends without a "
+                        "verdict takes nothing back", whole)
+
+    @staticmethod
+    def _rebuild_steps(conn, job_id: str, epoch: int, node_id: str, held: float,
+                       forfeited: float) -> Optional[list[tuple]]:
+        """An open hold's steps as (stage_idx, step, flops, status), replayed from when its steps
+        were billed and its checks ended; None if that does not add up to its totals."""
+        key = (job_id, epoch, node_id)
+        billed = conn.exec_driver_sql(
+            "SELECT created_at, stage_idx, step, billed_flops FROM usage_records WHERE kind = "
+            "'train' AND job_id = ? AND epoch = ? AND node_id = ? AND billed_flops > 0", key
+        ).fetchall()
+        ended = conn.exec_driver_sql(
+            "SELECT finished_at, stage_idx, step, status FROM verifications WHERE kind = 'replay' "
+            "AND job_id = ? AND epoch = ? AND target_node_id = ? AND finished_at IS NOT NULL "
+            "AND status IN ('refused', 'error')", key
+        ).fetchall()
+        if len({(stage_idx, step) for _, stage_idx, step, _ in billed}) != len(billed):
+            return None
+        # A step was billed and recorded in one go, as was a verdict with what it cost, so their
+        # times give the order. A tie that guesses wrong does not add up below.
+        events = sorted(
+            [(at, 0, (stage_idx, step), flops) for at, stage_idx, step, flops in billed]
+            + [(at, 1 if status == "refused" else 2, (stage_idx, step), 0.0)
+               for at, stage_idx, step, status in ended],
+            key=lambda e: e[:2])
+        on_hold, taken = {}, {}
+        for _, kind, which, flops in events:
+            if kind == 0:
+                on_hold[which] = flops
+            elif kind == 1:                     # a refusal took everything held so far
+                taken.update(on_hold)
+                on_hold.clear()
+            elif which in on_hold:              # no verdict: the sampled step was not paid
+                taken[which] = on_hold.pop(which)
+        if not (math.isclose(sum(on_hold.values()), held, rel_tol=1e-9, abs_tol=1e-6)
+                and math.isclose(sum(taken.values()), forfeited, rel_tol=1e-9, abs_tol=1e-6)):
+            return None
+        return ([(*which, flops, "held") for which, flops in on_hold.items()]
+                + [(*which, flops, "forfeited") for which, flops in taken.items()])
 
     def session(self) -> Session:
         return Session(self.engine, expire_on_commit=False)

@@ -518,7 +518,8 @@ class Coordinator:
         owner_id = (node.user_id if node and node.user_id else self.credits.owner_of(node_id))
         # Charged to the job now, paid to the node later: the figure is still only its own word
         # until the epoch's sampled steps have been replayed (VerificationManager.settle_holds).
-        take = (self.credits.hold_step(job.id, cur.epoch, node_id, owner_id, flops)
+        take = (self.credits.hold_step(job.id, cur.epoch, node_id, owner_id, flops,
+                                       stage_idx=msg.stage_idx, step=msg.step)
                 if acct is not None else 0.0)
         self.ledger.record_step(node_id, msg, billed_flops=take)
         spent = acct is not None and self.credits.job_exhausted(job.id)

@@ -9,6 +9,7 @@ with nothing of it still being checked.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import secrets
 
 import mlx.core as mx
@@ -20,7 +21,7 @@ from slashcompute.common.config import EngineConfig
 from slashcompute.community.credits import POT_ID, InsufficientCredits
 from slashcompute.coordinator.core import Coordinator
 from slashcompute.coordinator.db import (
-    Checkpoint, EarningHold, StageRun, User, Verification, now,
+    Checkpoint, EarningHold, JobAccount, StageRun, User, Verification, now,
 )
 from slashcompute.coordinator.partitioner import StagePlan
 from slashcompute.coordinator.scheduler import EpochState
@@ -211,7 +212,8 @@ async def test_a_failed_replay_returns_the_whole_epoch_to_the_job(pool):
 async def test_a_node_caught_out_bills_nothing_more_in_that_epoch(pool):
     await pool.step(1)
     assert pool.core.credits.forfeit_hold(pool.job.id, 1, "worker") == pytest.approx(pool.cost)
-    assert pool.core.credits.hold_step(pool.job.id, 1, "worker", pool.host.id, pool.cost) == 0.0
+    assert pool.core.credits.hold_step(pool.job.id, 1, "worker", pool.host.id, pool.cost,
+                                       stage_idx=0, step=2) == 0.0
     assert pool.spent() == pytest.approx(0.0)
 
 
@@ -468,6 +470,241 @@ async def test_a_hold_with_a_failed_replay_on_record_is_never_paid(pool, tmp_pat
     assert again.credits.job_account(pool.job.id).spent_flops == pytest.approx(0.0)
     await again.cancel_job(again.jobs[pool.job.id])             # and the requester has it back
     assert again.credits.balance(pool.requester.id) == pytest.approx(start + BUDGET / 2)
+
+
+# --------------------------------------------------------------------------- one step, one outcome
+
+
+async def _three_steps(pool):
+    """Steps 1 to 3 held, and step 2 sampled: the replay the node is going to keep back."""
+    for n in (1, 2, 3):
+        await pool.step(n)
+    return await pool.sample(2)
+
+
+async def _keep_back(pool, kept):
+    """Below the strike limit: everything held so far goes back, and the node goes on earning."""
+    await pool.hand_over(kept, 2, error="bundle no longer held")
+    assert pool.status(kept) == "refused"
+
+
+async def test_a_replay_that_runs_out_after_a_refusal_takes_nothing_earned_since(pool):
+    """The refusal took steps 1 to 3 back. Step 1's replay, still waiting for a Mac, then ran
+    out of time and took step 1's FLOPs back again, out of steps 4 and 5: the requester got
+    them twice and the node lost work nobody had questioned."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    await core.recovery.on_node_lost("checker", "disconnected")  # nobody to replay step 1
+    kept = await _three_steps(pool)
+    waiting = await pool.sample(1)
+    await pool.hand_over(waiting, 1)
+    await _keep_back(pool, kept)
+    assert pool.spent() == pytest.approx(0.0)
+    await pool.step(4)
+    await pool.step(5)
+    pool.end_epoch()
+    core.cfg.verify_queue_timeout_s = 0.0
+    await core.verification.tick()
+
+    assert pool.status(waiting) == "error"
+    assert credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)   # steps 4 and 5
+    assert pool.spent() == pytest.approx(2 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_verifier_error_after_a_refusal_takes_nothing_earned_since(pool):
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    kept = await _three_steps(pool)
+    checking = await pool.sample(1)
+    await pool.hand_over(checking, 1)
+    await core.verification.tick()                              # the checker has step 1
+    assert pool.status(checking) == "running"
+    await _keep_back(pool, kept)
+    await pool.step(4)
+    await pool.step(5)
+    await core.verification.on_result("checker", P.VerifyResult(
+        verify_id=checking, kind="replay", error="out of memory"))
+
+    assert pool.status(checking) == "error"
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(2 * pool.cost)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_restart_after_a_refusal_takes_nothing_earned_since(pool, tmp_path):
+    """Step 1's bundle had not come when the coordinator stopped. The restart ends that check
+    without a verdict, which took step 1 back again out of steps 4 and 5."""
+    kept = await _three_steps(pool)
+    unfetched = await pool.sample(1)
+    await _keep_back(pool, kept)
+    await pool.step(4)
+    await pool.step(5)
+    before = pool.book()
+
+    again = Coordinator(_config(tmp_path))
+    assert again.db.get(Verification, unfetched).status == "error"
+    assert again.credits.pending_earnings(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert again.verification.settle_holds() == 1
+    assert again.credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    pool.core = again
+    assert pool.book() == pytest.approx(before)
+
+
+@pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("REN")])
+async def test_each_step_is_paid_or_returned_once_whatever_order_its_checks_end_in(pool, order):
+    """R: the node keeps back sampled step 2 (what it is held for so far goes back). E: the
+    verifier of step 1 breaks (step 1 is not paid). N: the node earns step 4. Each step costs
+    a different amount, so a refund taken from the wrong step shows."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    cost = {n: pool.cost * (1 + n / 10) for n in (1, 2, 3, 4)}
+    for n in (1, 2, 3):
+        await pool.step(n, flops=cost[n])
+    checking = await pool.sample(1)
+    await pool.hand_over(checking, 1)
+    await core.verification.tick()                              # the checker has step 1
+    kept = await pool.sample(2)
+    held = {1, 2, 3}
+
+    async def refuse():
+        await _keep_back(pool, kept)
+        held.clear()
+
+    async def error():
+        await core.verification.on_result("checker", P.VerifyResult(
+            verify_id=checking, kind="replay", error="out of memory"))
+        held.discard(1)
+
+    async def earn():
+        await pool.step(4, flops=cost[4])
+        held.add(4)
+
+    for event in order:
+        await {"R": refuse, "E": error, "N": earn}[event]()
+    owed = sum(cost[n] for n in held)
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(owed)
+    pool.end_epoch()
+    core.verification.settle_holds()
+    assert credits.balance(pool.host.id) == pytest.approx(owed)
+    assert pool.spent() == pytest.approx(owed)                  # the rest went back to the job
+    assert pool.book() == pytest.approx(before)
+
+
+def _forget_held_steps(core):
+    """Make the database look like one from before holds were kept step by step."""
+    with core.db.engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE IF EXISTS held_steps")
+
+
+def _step_rows(core):
+    with core.db.engine.connect() as conn:
+        return sorted(conn.exec_driver_sql("SELECT step, status, flops FROM held_steps").all(),
+                      key=lambda r: (r[0] or 0, r[1]))
+
+
+async def test_an_open_hold_from_before_the_upgrade_is_split_into_its_steps(pool, tmp_path):
+    """A pool upgraded mid-epoch: the hold was one total. Rebuilt from what each step was
+    billed and the checks that ended since, a check that ends after the upgrade takes nothing
+    the refusal already took, and upgrading twice changes nothing."""
+    core = pool.core
+    await core.recovery.on_node_lost("checker", "disconnected")
+    kept = await _three_steps(pool)
+    waiting = await pool.sample(1)
+    await pool.hand_over(waiting, 1)
+    await _keep_back(pool, kept)
+    await pool.step(4)
+    await pool.step(5)
+    before = pool.book()
+    _forget_held_steps(core)
+
+    again = Coordinator(_config(tmp_path))
+    again.db._migrate()                                         # a second start finds it done
+    assert again.credits.pending_earnings(pool.host.id) == pytest.approx(2 * pool.cost)
+    again.cfg.verify_queue_timeout_s = 0.0
+    await again.verification.tick()
+    assert again.db.get(Verification, waiting).status == "error"
+    assert again.credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert [(step, status) for step, status, _ in _step_rows(again)] == [
+        (1, "forfeited"), (2, "forfeited"), (3, "forfeited"), (4, "released"), (5, "released")]
+    pool.core = again
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_an_open_hold_whose_steps_do_not_add_up_is_kept_whole_on_upgrade(pool, tmp_path):
+    """Before the upgrade a late check had already taken step 1 back a second time, so the
+    hold no longer matches what its steps were billed. It is kept as one amount that no check
+    of a single step can reach: what it still holds is paid, and nothing is taken twice again."""
+    core = pool.core
+    kept = await _three_steps(pool)
+    checking = await pool.sample(1)
+    await pool.hand_over(checking, 1)
+    await core.verification.tick()                              # the checker has step 1
+    waiting = await pool.sample(3)
+    await pool.hand_over(waiting, 3)                            # step 3 waits for a free Mac
+    await _keep_back(pool, kept)
+    for n in (4, 5, 6):
+        await pool.step(n)
+    await core.verification.on_result("checker", P.VerifyResult(
+        verify_id=checking, kind="replay", error="out of memory"))
+    # What the version before did there: step 1 taken back again, out of steps 4 to 6.
+    hold = pool.hold()
+    core.db.update(EarningHold, hold.id, flops=hold.flops - pool.cost,
+                   forfeited_flops=hold.forfeited_flops + pool.cost)
+    core.db.update(JobAccount, pool.job.id, spent_flops=pool.spent() - pool.cost)
+    before = pool.book()
+    _forget_held_steps(core)
+
+    again = Coordinator(_config(tmp_path))
+    assert again.credits.pending_earnings(pool.host.id) == pytest.approx(2 * pool.cost)
+    again.cfg.verify_queue_timeout_s = 0.0
+    await again.verification.tick()
+    assert again.db.get(Verification, waiting).status == "error"
+    assert again.credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert _step_rows(again) == [(None, "forfeited", pytest.approx(4 * pool.cost)),
+                                  (None, "released", pytest.approx(2 * pool.cost))]
+    pool.core = again
+    assert pool.book() == pytest.approx(before)
+
+
+def test_a_hold_pays_or_returns_each_step_once_in_any_order(core):
+    """Every order of what can happen to a hold, against what each step should become."""
+    credits = core.credits
+    credits.contribute("requester", BUDGET)
+    cost = {1: 1.0e6, 2: 2.0e6, 3: 4.0e6, 4: 8.0e6}
+    for i, order in enumerate(itertools.permutations(
+            ("step 1", "so far", "earn 4", "step 4", "all"))):
+        job = f"job-{i}"
+        credits.reserve_job("requester", job, 1e9)
+        charged = [credits.hold_step(job, 1, "worker", None, cost[n], stage_idx=0, step=n)
+                   for n in (1, 2, 3, 1)]
+        assert charged == [cost[1], cost[2], cost[3], 0.0]      # a step is charged once
+        held, closed = {1, 2, 3}, False
+        for event in order:
+            if event == "earn 4":
+                got = credits.hold_step(job, 1, "worker", None, cost[4], stage_idx=0, step=4)
+                assert got == (0.0 if closed else cost[4]), order
+                if not closed:
+                    held.add(4)
+            elif event.startswith("step"):
+                n = int(event[-1])
+                want = cost[n] if n in held else 0.0
+                assert credits.forfeit_step(job, 1, "worker", 0, n) == want, order
+                held.discard(n)
+            else:
+                want = sum(cost[n] for n in held)
+                assert credits.forfeit_hold(job, 1, "worker", close=event == "all") == want, order
+                held.clear()
+                closed = closed or event == "all"
+        owed = sum(cost[n] for n in held)
+        hold = next((h for h in credits.open_holds() if h.job_id == job), None)
+        assert (hold is None) == closed, order
+        assert (credits.release_hold(hold.id) if hold else 0.0) == pytest.approx(owed), order
+        assert credits.job_account(job).spent_flops == pytest.approx(owed), order
+    assert (credits.balance(POT_ID) + credits.balance("requester")
+            + credits.reserved_in_flight("requester")) == pytest.approx(BUDGET)
 
 
 # --------------------------------------------------------------------------- checkpoints

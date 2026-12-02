@@ -14,7 +14,7 @@ from sqlmodel import Session, select
 
 from slashcompute.common.config import WELCOME_FLOPS
 from slashcompute.coordinator.db import (
-    CreditTxn, Database, EarningHold, JobAccount, NodeOwner, User, now,
+    CreditTxn, Database, EarningHold, HeldStep, JobAccount, NodeOwner, User, now,
 )
 
 # Holds what nobody may earn (see _host_rows), so charged FLOPs never vanish.
@@ -198,36 +198,63 @@ class Credits:
     # ------------------------------------------------------------ held training earnings
 
     def hold_step(self, job_id: str, epoch: int, node_id: str, owner_id: Optional[str],
-                  flops: float) -> float:
+                  flops: float, *, stage_idx: int, step: int) -> float:
         """Charge a job's reserve for one training step and keep the amount back for the node
         that ran it, instead of paying it. Returns the FLOPs charged.
 
         What a node reports proves nothing until a sampled step of it has been replayed, so
-        nothing is spendable before release_hold. A node whose hold for this epoch is already
-        settled (forfeited, or the epoch was closed and paid) charges nothing more."""
+        nothing is spendable before release_hold. The step is held as its own row (HeldStep), so
+        what a check of it decides later applies to it and to nothing earned since. A node whose
+        hold for this epoch is already settled (forfeited, or the epoch was closed and paid)
+        charges nothing more, and a step already charged is not charged again."""
         if flops <= 0:
             return 0.0
         with self._spend_lock, self.db.session() as s:
             acct = s.get(JobAccount, job_id)
             if acct is None:
                 return 0.0
-            hold = s.exec(select(EarningHold).where(
-                EarningHold.job_id == job_id, EarningHold.epoch == epoch,
-                EarningHold.node_id == node_id)).first()
+            hold = self._hold(s, job_id, epoch, node_id)
             if hold is not None and hold.status != "held":
                 return 0.0
+            if hold is not None and s.exec(select(HeldStep.id).where(
+                    HeldStep.hold_id == hold.id, HeldStep.stage_idx == stage_idx,
+                    HeldStep.step == step)).first() is not None:
+                return 0.0  # billed already: what is decided about a step must find one charge
             take = min(flops, acct.reserved_flops - acct.spent_flops)
             if take <= 0:
                 return 0.0
             if hold is None:
                 hold = EarningHold(job_id=job_id, epoch=epoch, node_id=node_id, owner_id=owner_id)
+                s.add(hold)
+                s.flush()  # its id, for the step
             hold.flops += take
             acct.spent_flops += take
             s.add(acct)
             s.add(hold)
+            s.add(HeldStep(hold_id=hold.id, stage_idx=stage_idx, step=step, flops=take))
             s.add(CreditTxn(user_id=acct.user_id, kind="consumed", amount=take, job_id=job_id))
             s.commit()
         return take
+
+    @staticmethod
+    def _hold(s: Session, job_id: str, epoch: int, node_id: str) -> Optional[EarningHold]:
+        return s.exec(select(EarningHold).where(
+            EarningHold.job_id == job_id, EarningHold.epoch == epoch,
+            EarningHold.node_id == node_id)).first()
+
+    @staticmethod
+    def _settle_steps(s: Session, hold: EarningHold, steps: list[HeldStep], status: str) -> float:
+        """Mark ``steps`` of ``hold`` paid ("released") or returned ("forfeited") and bring the
+        hold's totals in line with its steps. Returns the FLOPs of ``steps``."""
+        stamp = now()
+        for row in steps:
+            row.status, row.resolved_at = status, stamp
+            s.add(row)
+        rows = s.exec(select(HeldStep).where(HeldStep.hold_id == hold.id)).all()
+        hold.flops = sum(r.flops for r in rows if r.status != "forfeited")
+        hold.forfeited_flops = sum(r.flops for r in rows if r.status == "forfeited")
+        s.add(hold)
+        return sum(row.flops for row in steps)
 
     def open_holds(self) -> list[EarningHold]:
         with self.db.session() as s:
@@ -243,49 +270,60 @@ class Credits:
         return float(total or 0.0)
 
     def release_hold(self, hold_id: int) -> float:
-        """Pay a hold to its owner: the banned-owner rule is that of now.
-        Returns the FLOPs paid; a hold that is no longer held pays nothing."""
+        """Pay a hold to its owner: every step of it still held, at once. The banned-owner rule
+        is that of now. Returns the FLOPs paid; a hold that is no longer held pays nothing."""
         with self._spend_lock, self.db.session() as s:
             hold = s.get(EarningHold, hold_id)
             if hold is None or hold.status != "held":
                 return 0.0
+            steps = self._held_steps(s, hold)
+            paid = self._settle_steps(s, hold, steps, "released") if steps else 0.0
             hold.status, hold.resolved_at = "released", now()
             s.add(hold)
-            if hold.flops > 0:
+            if paid > 0:
                 owner = s.get(User, hold.owner_id) if hold.owner_id else None
-                for row in self._host_rows(owner, hold.flops, node_id=hold.node_id,
-                                           job_id=hold.job_id):
+                for row in self._host_rows(owner, paid, node_id=hold.node_id, job_id=hold.job_id):
                     s.add(row)
             s.commit()
-            return hold.flops
+            return paid
 
-    def forfeit_hold(self, job_id: str, epoch: int, node_id: str, flops: Optional[float] = None,
-                     *, close: Optional[bool] = None,
+    def forfeit_hold(self, job_id: str, epoch: int, node_id: str, *, close: bool = True,
                      also: Optional[Callable[[Session], None]] = None) -> float:
-        """Take back what a node was held for this epoch (all of it, or ``flops`` of it) and
-        return it to the job's reserve. Returns the FLOPs taken back.
+        """Take back every step a node is still held for in this epoch and return it to the
+        job's reserve. Returns the FLOPs taken back.
 
-        ``close`` (the default when taking all of it) settles the hold as forfeited, so later
-        steps of that node in the epoch charge nothing; without it the node goes on earning from
-        what is left. ``also`` writes in the same transaction: the verdict that costs the node
-        its hold is recorded with the forfeit or not at all, so a crash between the two cannot
-        leave a rejected hold looking payable.
+        ``close`` (the default) settles the hold as forfeited, so later steps of that node in the
+        epoch charge nothing. Without it the node goes on earning, and the steps it earns from
+        then on are not touched by this forfeit. ``also`` writes in the same transaction: the
+        verdict that costs the node its hold is recorded with the forfeit or not at all, so a
+        crash between the two cannot leave a rejected hold looking payable.
         The job's account is only un-spent here: a caller whose job has already ended settles it
         again to hand the amount to the requester."""
-        if close is None:
-            close = flops is None
+        return self._forfeit(job_id, epoch, node_id, None, close, also)
+
+    def forfeit_step(self, job_id: str, epoch: int, node_id: str, stage_idx: Optional[int],
+                     step: Optional[int], *,
+                     also: Optional[Callable[[Session], None]] = None) -> float:
+        """Take back one step a node is held for and return it to the job's reserve, if it is
+        still held. Returns the FLOPs taken back: nothing for a step already returned (by a
+        refusal that took everything held so far, say), paid, or never charged, so whatever
+        order a step's checks end in, it is returned at most once and never out of other work.
+        The hold stays open. ``also`` and the job's account as in forfeit_hold."""
+        return self._forfeit(job_id, epoch, node_id, (stage_idx, step), False, also)
+
+    def _forfeit(self, job_id: str, epoch: int, node_id: str,
+                 step: Optional[tuple[Optional[int], Optional[int]]], close: bool,
+                 also: Optional[Callable[[Session], None]]) -> float:
         with self._spend_lock, self.db.session() as s:
-            hold = s.exec(select(EarningHold).where(
-                EarningHold.job_id == job_id, EarningHold.epoch == epoch,
-                EarningHold.node_id == node_id)).first()
+            hold = self._hold(s, job_id, epoch, node_id)
             if hold is None and close:
                 # Nothing charged yet: still close the epoch to this node.
                 hold = EarningHold(job_id=job_id, epoch=epoch, node_id=node_id)
             amount = 0.0
             if hold is not None and hold.status == "held":
-                amount = hold.flops if flops is None else max(0.0, min(float(flops), hold.flops))
-                hold.flops -= amount
-                hold.forfeited_flops += amount
+                taken = self._held_steps(s, hold, step)
+                if taken:
+                    amount = self._settle_steps(s, hold, taken, "forfeited")
                 if close:
                     hold.status, hold.resolved_at = "forfeited", now()
                 s.add(hold)
@@ -299,6 +337,17 @@ class Credits:
                 also(s)
             s.commit()
             return amount
+
+    @staticmethod
+    def _held_steps(s: Session, hold: EarningHold,
+                    step: Optional[tuple[int, int]] = None) -> list[HeldStep]:
+        """The steps of ``hold`` still held: all of them, or the one ``step`` (stage, step)."""
+        if hold.id is None or (step is not None and None in step):
+            return []  # a new hold has none; a row with no step is not any one step's
+        q = select(HeldStep).where(HeldStep.hold_id == hold.id, HeldStep.status == "held")
+        if step is not None:
+            q = q.where(HeldStep.stage_idx == step[0], HeldStep.step == step[1])
+        return list(s.exec(q).all())
 
     def grant_welcome(self, user_id: str, flops: float = WELCOME_FLOPS) -> float:
         """One-time sign-in credit. Returns FLOPs granted (0 if already given)."""
