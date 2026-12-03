@@ -25,7 +25,9 @@ A sampled step is paid only if its replay passed:
   that epoch so far, whether its stage is still running or has stopped: agents keep a step's
   bundle until the coordinator has had its report, so there is nothing honest about not having
   it, and a step that could be dodged by stopping first would never be checked.
-  ``verify_max_target_errors`` of those in one epoch count as a failed replay.
+  ``verify_max_target_errors`` of those in one epoch count as a failed replay. An upload that
+  could not reach the coordinator is not one yet: the agent tries again, and the step counts as
+  not handed over only if ``verify_fetch_timeout_s`` passes without it.
 * An ``error`` is nobody's fault (no verifier, a verifier that broke, a coordinator restart).
   Nobody is blamed, but the sampled step went unchecked, so it alone is not paid.
 
@@ -336,8 +338,10 @@ class VerificationManager:
         v = Verification(id=uuid.uuid4().hex, kind="replay", job_id=job.id, epoch=epoch, step=step,
                          stage_idx=stage_idx, target_node_id=node_id, status="fetching")
         self.core.db.add(v)
+        # Saying how long we wait lets an agent that cannot reach us keep trying for all of it.
         await self.core.send(node_id, VerifyFetch(verify_id=v.id, job_id=job.id, epoch=epoch,
-                                                  stage_idx=stage_idx, step=step))
+                                                  stage_idx=stage_idx, step=step,
+                                                  wait_s=self.core.cfg.verify_fetch_timeout_s))
         return v.id
 
     # ------------------------------------------------------------ bundle
@@ -351,6 +355,14 @@ class VerificationManager:
     async def on_bundle_ready(self, node_id: str, msg: VerifyBundleReady) -> None:
         v = self._get(msg.verify_id)
         if v is None or v.status != "fetching" or v.target_node_id != node_id:
+            return
+        if msg.error_kind == "unreachable":
+            # The node has the bundle, but its upload could not reach us, retries included. No
+            # refusal, and no excuse either: the step stays asked for, so the bundle can still
+            # come, and if it has not by ``verify_fetch_timeout_s`` it costs what a step not
+            # handed over costs (``_expire``).
+            log.warning("verification %s: node %s could not upload its bundle yet: %s",
+                        v.id[:8], node_id[:8], msg.error)
             return
         if msg.error or not self.bundle_path(v.id).exists():
             await self._not_delivered(v, msg.error or "bundle missing")

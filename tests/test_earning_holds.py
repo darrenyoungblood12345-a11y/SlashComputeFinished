@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import closing
 
+import httpx
 import mlx.core as mx
 import pytest
 from sqlmodel import select
@@ -320,6 +321,192 @@ async def test_a_bundle_that_never_comes_counts_as_kept_back(pool):
     await core.verification.tick()
     assert pool.status(vid) == "refused"
     assert pool.spent() == pytest.approx(0.0)
+
+
+async def _cannot_upload(pool, vid, step, kind="unreachable"):
+    """The worker reports that it could not hand the bundle over, and why (``kind``)."""
+    await pool.core.verification.on_bundle_ready("worker", P.VerifyBundleReady(
+        verify_id=vid, job_id=pool.job.id, stage_idx=0, step=step,
+        error="bundle upload failed: [Errno 61] Connection refused", error_kind=kind))
+
+
+async def test_a_bundle_that_could_not_reach_the_coordinator_is_still_waited_for(pool):
+    """An upload that failed was taken as a refusal on the spot: a network blip cost the Mac
+    everything it had earned in the epoch so far, although it still had the bundle."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    vid = await pool.sample(2)
+    await _cannot_upload(pool, vid, 2)
+    assert pool.status(vid) == "fetching"                       # still asked for
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+    await pool.hand_over(vid, 2)                                # and it gets through in time
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+@pytest.mark.parametrize("kind", [None, "not_held", "a_later_kind"])
+async def test_any_other_bundle_error_is_still_a_step_kept_back_at_once(pool, kind):
+    """An older agent says nothing of why (None), "not_held" says the bundle is gone, and a kind
+    this coordinator does not know is read the way every error was read before."""
+    for step in (1, 2):
+        await pool.step(step)
+    vid = await pool.sample(2)
+    await _cannot_upload(pool, vid, 2, kind)
+    assert pool.status(vid) == "refused"
+    assert pool.spent() == pytest.approx(0.0)
+    assert pool.core.credits.pending_earnings(pool.host.id) == 0.0
+
+
+async def test_a_node_whose_uploads_never_get_through_is_still_caught(pool):
+    """Waiting is not an excuse: answering every sampled step with "could not upload" ends the
+    way keeping them back does."""
+    core = pool.core
+    for step in (1, 2, 3):
+        await pool.step(step)
+    one, two = await pool.sample(1), await pool.sample(2)
+    await _cannot_upload(pool, one, 1)
+    await _cannot_upload(pool, two, 2)
+    core.cfg.verify_fetch_timeout_s = 0.0
+    await core.verification.tick()
+    assert (pool.status(one), pool.status(two)) == ("refused", "refused")
+    assert core.registry.get("worker").canary_passed is False
+    assert pool.job.current.closed and pool.hold().status == "forfeited"
+
+
+class _BundleEndpoint:
+    """The coordinator's bundle upload as the worker's agent reaches it: the first ``failures``
+    uploads do not get through, and with ``status`` the coordinator answers that instead."""
+
+    def __init__(self, pool, failures=0, status=None):
+        self.pool, self.failures, self.status, self.calls = pool, failures, status, 0
+
+    def put_bytes(self, path, data, params=None, timeout=None):
+        self.calls += 1
+        req = httpx.Request("POST", "http://coordinator" + path)
+        if self.calls <= self.failures:
+            raise httpx.ConnectError("connection refused", request=req)
+        if self.status is not None:
+            httpx.Response(self.status, request=req).raise_for_status()
+        self.pool.core.verification.store_bundle(path.split("/")[2], data)
+
+
+def _worker_agent(pool, tmp_path, monkeypatch, endpoint):
+    """The worker's agent: its stage still holds every step, its uploads go to ``endpoint`` and
+    its reports straight to the coordinator. Its pauses between tries (2, 4, 8, 16, then every
+    15 s) take 0.01 s each here."""
+    from slashcompute.agent import daemon as agent
+
+    monkeypatch.setattr(agent, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (0.01, 0.01, 0.01, 0.01))
+    monkeypatch.setattr(agent, "BUNDLE_UPLOAD_STEADY_DELAY_S", 0.01)
+    monkeypatch.setattr(agent, "BUNDLE_UPLOAD_MARGIN_S", 0.1)
+    worker = agent.Daemon(agent.AgentOptions(url="http://127.0.0.1:9930", home=tmp_path / "agent",
+                                             localhost=True))
+    worker.opt.http.put_bytes = endpoint.put_bytes
+
+    async def send(msg):
+        await pool.core.verification.on_bundle_ready("worker", msg)
+
+    worker.send = send
+
+    class Ring:
+        def save_bundle(self, step, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            mx.save_safetensors(str(dest), pool.tensors(step))
+            return True
+
+    layers = pool.job.profile.num_layers
+    worker._stage = agent._Stage(P.StageAssignment(
+        job_id=pool.job.id, epoch=1, stage_idx=0, num_stages=1, layer_start=0, layer_end=layers,
+        num_layers=layers, spec=pool.job.spec, checkpoint_every=25, verify_ring_size=8),
+        session=Ring())
+    return worker
+
+
+async def _asked(pool, worker, step) -> str:
+    """Sample ``step`` and let the worker's agent answer, retries and all."""
+    vid = await pool.sample(step)
+    [fetch] = [m for m in pool.sent["worker"] if isinstance(m, P.VerifyFetch) and m.verify_id == vid]
+    await worker._handle(fetch)
+    await asyncio.wait_for(asyncio.gather(*worker._tasks), 10)
+    return vid
+
+
+async def test_a_bundle_upload_that_fails_to_connect_is_retried_and_nothing_is_lost(
+        pool, tmp_path, monkeypatch):
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    endpoint = _BundleEndpoint(pool, failures=2)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.calls == 3 and pool.status(vid) == "queued"
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_an_outage_of_a_minute_still_ends_with_the_bundle_delivered_and_paid(
+        pool, tmp_path, monkeypatch):
+    """The agent gave up after five tries, about 30 s, while the coordinator waits 120 s for the
+    bundle: a minute without a connection cost the Mac the epoch. Six failures are that minute."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    endpoint = _BundleEndpoint(pool, failures=6)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.calls == 7 and pool.status(vid) == "queued"
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(3 * pool.cost)
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_bundle_upload_that_never_connects_costs_what_a_step_kept_back_costs_once(
+        pool, tmp_path, monkeypatch):
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    core.cfg.verify_fetch_timeout_s = 0.5                       # what the agent is told it has
+    endpoint = _BundleEndpoint(pool, failures=1000)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.calls > 5 and pool.status(vid) == "fetching"   # tried for all of it
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+    core.cfg.verify_fetch_timeout_s = 0.0                       # the coordinator's wait runs out
+    await core.verification.tick()
+    assert pool.status(vid) == "refused"
+    assert pool.spent() == pytest.approx(0.0) and credits.pending_earnings(pool.host.id) == 0.0
+    assert core.registry.get("worker").canary_passed is True    # one step kept back, as before
+    assert not pool.job.current.closed
+    await pool.step(4)
+    await core.verification.tick()
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(pool.cost)   # taken once
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_bundle_upload_the_coordinator_turns_down_is_not_tried_again(
+        pool, tmp_path, monkeypatch):
+    before = pool.book()
+    for step in (1, 2):
+        await pool.step(step)
+    endpoint = _BundleEndpoint(pool, status=413)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.calls == 1 and pool.status(vid) == "refused"
+    assert pool.spent() == pytest.approx(0.0)
+    assert pool.book() == pytest.approx(before)
 
 
 async def test_a_node_that_leaves_with_a_sampled_step_is_not_paid_for_it(pool):

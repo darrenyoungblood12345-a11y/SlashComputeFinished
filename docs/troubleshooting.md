@@ -217,6 +217,12 @@ and Stop waits up to 10 s for the coordinator to ask for the last steps. So `ref
 was running normally means an agent from before this was added (update it), a worker that was
 killed, or a Mac that kept the step back.
 
+An upload that cannot reach the coordinator is tried again until shortly before
+`SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S` (120 s) has passed, which is how long the coordinator waits
+for it, so a network outage shorter than that costs nothing. One that lasts longer still makes
+the step `refused`, and the agent's log says `verify bundle upload could not reach the
+coordinator`. (With a coordinator from before this, the agent tries for about 30 s.)
+
 ## Is the app running the code you think?
 
 The app carries its own copy of `/compute`. A fix in the repository reaches it only when the app

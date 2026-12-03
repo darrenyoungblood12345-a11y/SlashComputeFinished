@@ -148,6 +148,15 @@ class VerifyBundleReady(Msg):
     step: int
     path: Optional[str] = None  # local to the worker; None if no longer held
     error: Optional[str] = None
+    # Why there is no bundle, when ``error`` is set. A plain str, so a kind added later still
+    # parses; a coordinator takes None (older agents, and errors that fit no kind) and any kind
+    # it does not know as a step not handed over.
+    #   "not_held"     the agent does not have the step's bundle (any more).
+    #   "unreachable"  it has the bundle, but its upload could not reach the coordinator,
+    #                  retried until shortly before ``VerifyFetch.wait_s`` ran out. The
+    #                  coordinator keeps the step asked for until its fetch deadline, so the
+    #                  bundle can still arrive.
+    error_kind: Optional[str] = None
 
 
 class VerifyResult(Msg):
@@ -215,6 +224,10 @@ class VerifyFetch(Msg):
     epoch: int
     stage_idx: int
     step: int
+    # How many seconds the coordinator will still wait for the bundle, counted from when it
+    # sent this message (None from older coordinators). An agent that cannot reach it keeps
+    # trying the upload until shortly before then; without it, on a fixed, shorter schedule.
+    wait_s: Optional[float] = None
 
 
 class VerifyRequest(Msg):

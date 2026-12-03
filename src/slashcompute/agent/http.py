@@ -37,7 +37,10 @@ class CoordHTTP:
                     f.write(chunk)
         return dest
 
-    def put_bytes(self, path: str, data: bytes, params: dict | None = None) -> None:
+    def put_bytes(self, path: str, data: bytes, params: dict | None = None,
+                  timeout: httpx.Timeout | None = None) -> None:
+        """``timeout`` replaces this client's own for this call only."""
         url = self.url(path)
-        r = httpx.post(url, content=data, params=params, headers=self._headers(url), timeout=self.timeout)
+        r = httpx.post(url, content=data, params=params, headers=self._headers(url),
+                       timeout=self.timeout if timeout is None else timeout)
         r.raise_for_status()

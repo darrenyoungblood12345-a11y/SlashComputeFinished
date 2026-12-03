@@ -56,6 +56,17 @@ FETCH_LOG_EVERY_S = 30.0
 # as not held.
 BUNDLE_ANSWER_TIMEOUT_S = 60.0
 BUNDLE_STOP_GRACE_S = 2.0       # a worker being stopped gets this long to answer what was asked
+# A sampled step's upload that cannot reach the coordinator is tried again after each of these
+# pauses, as a checkpoint's is (``worker.upload_checkpoint``), then every
+# BUNDLE_UPLOAD_STEADY_DELAY_S for as long as the coordinator said it waits (``VerifyFetch.
+# wait_s``), stopping BUNDLE_UPLOAD_MARGIN_S short of that. A coordinator that does not say gets
+# these pauses only, which fit inside its default wait (120 s).
+BUNDLE_UPLOAD_RETRY_DELAYS_S = (2.0, 4.0, 8.0, 16.0)
+BUNDLE_UPLOAD_STEADY_DELAY_S = 15.0
+BUNDLE_UPLOAD_MARGIN_S = 5.0
+# Connecting for an upload gets this long, and never more than the coordinator still waits: an
+# address that drops packets held one attempt for the whole HTTP timeout (120 s).
+BUNDLE_CONNECT_TIMEOUT_S = 10.0
 # On the way out, how long to wait for the coordinator to have our last reports and the sampled
 # steps it asks for on reading them.
 LEAVE_FLUSH_S = 10.0
@@ -816,6 +827,8 @@ class Daemon:
             ))
 
     async def _on_fetch(self, msg: VerifyFetch) -> None:
+        # When the coordinator stops waiting for the bundle, by our clock (None: it didn't say).
+        until = None if msg.wait_s is None else time.monotonic() + msg.wait_s
         dest = bundle_path(self.opt.paths.job_dir(msg.job_id, msg.epoch), msg.step)
         self._asked.add((msg.job_id, msg.epoch, msg.step))
         self._uploads += 1                       # until _send_bundle is through (see _flush)
@@ -836,14 +849,18 @@ class Daemon:
                 except asyncio.TimeoutError:
                     return False
 
-            self._spawn(self._send_bundle(msg, dest, saved))
+            self._spawn(self._send_bundle(msg, dest, saved, until))
             return
+        # An in-process ring is read now, for the same reason. The upload runs in a task too:
+        # it is tried again while the coordinator cannot be reached, and this loop must keep
+        # reading meanwhile.
         session = held.session if held is not None else None
-
-        async def save() -> bool:
-            return bool(session and session.save_bundle(msg.step, dest))
-
-        await self._send_bundle(msg, dest, save)
+        saved = asyncio.get_running_loop().create_future()
+        try:
+            saved.set_result(bool(session and session.save_bundle(msg.step, dest)))
+        except Exception as e:
+            saved.set_exception(e)               # reported by _send_bundle
+        self._spawn(self._send_bundle(msg, dest, lambda: saved, until))
 
     def _ask_worker_for_bundle(self, stage: _Stage, step: int) -> asyncio.Future:
         """Ask ``stage``'s sandboxed worker to save what it holds for ``step`` into the job
@@ -863,16 +880,20 @@ class Daemon:
         return answer
 
     async def _send_bundle(self, msg: VerifyFetch, dest: Path,
-                           save: Callable[[], Awaitable[bool]]) -> None:
+                           save: Callable[[], Awaitable[bool]], until: Optional[float]) -> None:
         """Upload the bundle ``save`` puts at ``dest`` and tell the coordinator, also when
         there is none. A stage that has stopped left its unreported steps at ``dest`` itself
         (``StageCompute.release_ring``), so the file counts whoever wrote it."""
-        error = None
+        error = kind = None
         try:
             if await save() or await asyncio.to_thread(dest.is_file):
-                await asyncio.to_thread(self._upload, f"/verify/{msg.verify_id}/bundle", dest)
+                await self._upload_bundle(f"/verify/{msg.verify_id}/bundle", dest, until)
             else:
-                error = "bundle no longer held"
+                error, kind = "bundle no longer held", "not_held"
+        except httpx.TransportError as e:
+            # Still here, so the coordinator keeps waiting for it (see VerifyBundleReady).
+            log.warning("verify bundle upload could not reach the coordinator: %s", e)
+            error, kind = f"bundle upload failed: {e}", "unreachable"
         except Exception as e:           # the coordinator must hear back, and the session must survive
             log.exception("verify bundle upload failed")
             error = f"bundle upload failed: {e}"
@@ -880,8 +901,39 @@ class Daemon:
             self._uploads -= 1
         await self.send(VerifyBundleReady(
             verify_id=msg.verify_id, job_id=msg.job_id, stage_idx=msg.stage_idx,
-            step=msg.step, path=None if error else str(dest), error=error,
+            step=msg.step, path=None if error else str(dest), error=error, error_kind=kind,
         ))
+
+    async def _upload_bundle(self, path: str, src: Path, until: Optional[float]) -> None:
+        """Upload a sampled step's bundle, trying again while the coordinator cannot be reached
+        (a blip must not cost the epoch's earnings): until shortly before ``until``, or on the
+        fixed schedule when the coordinator did not say how long it waits, and never once the
+        agent stops. An HTTP error is the coordinator's answer, and final."""
+        pauses = iter(BUNDLE_UPLOAD_RETRY_DELAYS_S)
+        while True:
+            try:
+                await asyncio.to_thread(self._upload, path, src, self._bundle_timeout(until))
+                return
+            except httpx.TransportError as e:
+                delay = next(pauses, None if until is None else BUNDLE_UPLOAD_STEADY_DELAY_S)
+                if delay is not None and until is not None:
+                    # The last try comes just before the coordinator stops waiting, not after.
+                    delay = min(delay, until - BUNDLE_UPLOAD_MARGIN_S - time.monotonic())
+                if delay is None or delay <= 0:
+                    raise
+                log.warning("verify bundle upload failed (%s); retrying in %.0fs", e, delay)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), delay)
+                if self._stop.is_set():
+                    raise
+
+    def _bundle_timeout(self, until: Optional[float]) -> httpx.Timeout:
+        """The client's own timeout, but a short connect that cannot outlast the coordinator's
+        wait (it still gets a second when that is nearly over)."""
+        connect = BUNDLE_CONNECT_TIMEOUT_S
+        if until is not None:
+            connect = max(min(connect, until - time.monotonic()), 1.0)
+        return httpx.Timeout(self.opt.http.timeout, connect=connect)
 
     async def _on_verify(self, msg: VerifyRequest) -> None:
         # Downloads, replays and uploads run off the event loop so heartbeats keep flowing.
@@ -905,8 +957,8 @@ class Daemon:
             log.exception("verify %s failed", msg.kind)
             await self.send(VerifyResult(verify_id=msg.verify_id, kind=msg.kind, error=str(e)))
 
-    def _upload(self, path: str, src: Path) -> None:
-        self.opt.http.put_bytes(path, src.read_bytes())
+    def _upload(self, path: str, src: Path, timeout: Optional[httpx.Timeout] = None) -> None:
+        self.opt.http.put_bytes(path, src.read_bytes(), timeout=timeout)
 
     async def shutdown(self) -> None:
         if self._stopping:  # a second SIGTERM while draining
