@@ -304,10 +304,90 @@ def test_a_step_leaving_the_ring_unreported_can_still_be_handed_over(tiny_model,
     assert digest(mx.load(str(kept / "bundle_6.safetensors"))["out"]) == digests[6][1]
 
 
-def test_steps_kept_on_disk_are_bounded(tiny_model, tiny_dataset, tmp_path, monkeypatch):
-    monkeypatch.setattr("slashcompute.pipeline.stage.MAX_KEPT_STEPS", 3)
+def test_no_unreported_step_is_let_go_however_many_wait(tiny_model, tiny_dataset, tmp_path):
+    """Kept steps were capped at 64 (and 8 in the ring): an agent cut off for more steps than
+    that dropped the oldest, which the coordinator was reading next and could sample, and an
+    honest Mac lost the epoch for a step it had computed. What bounds them now is how long
+    reports can go unacknowledged; they go when they are settled."""
     c = build_compute(_spec(tiny_model, tiny_dataset), 0, 6, 6, ring_size=1,
                       keep_path=lambda step: tmp_path / f"bundle_{step}.safetensors")
-    for step in range(1, 9):                                # cut off: nothing is ever settled
-        _remember(c, step)
-    assert _kept(tmp_path) == [f"bundle_{s}.safetensors" for s in (5, 6, 7)]
+    digests = {step: _remember(c, step) for step in range(1, 101)}   # cut off: nothing settled
+    assert len(_kept(tmp_path)) == 99                       # all but the one still in the ring
+    dest = tmp_path / "asked" / "bundle_1.safetensors"
+    dest.parent.mkdir()
+    assert c.save_bundle(1, dest)                           # the oldest, read first after it
+    assert digest(mx.load(str(dest))["out"]) == digests[1][1]
+    c.settle(100)
+    assert _kept(tmp_path) == ["asked", "bundle_1.safetensors"]    # 1 was asked for: it stays
+
+
+def test_a_kept_step_loads_as_the_arrays_it_held_whatever_their_type(tmp_path):
+    """Held steps are written as safetensors by hand, without MLX (a worker writes them from its
+    stdin thread during a compute call). The checker reads them with MLX: every type a step can
+    hold has to come back as the same array, the step number with it."""
+    from slashcompute.pipeline.stage import _SAFETENSORS_DTYPES, _to_host, _write_bundle
+    from slashcompute.transport.serialization import dtype_name
+
+    held = {name: mx.array([[0, 1, 2], [3, 4, 5]]).astype(
+                mx.bool_ if name == "bool" else getattr(mx, name), stream=mx.cpu)
+            for name in _SAFETENSORS_DTYPES}
+    held["a_number"] = mx.array(1.5)
+    held["nothing"] = mx.zeros((0, 4))
+    path = tmp_path / "bundle_7.safetensors"
+    _write_bundle(path, {name: _to_host(a) for name, a in held.items()}, 7)
+    loaded, meta = mx.load(str(path), return_metadata=True)
+    assert meta == {"step": "7"} and set(loaded) == set(held)
+    for name, a in held.items():
+        assert (dtype_name(loaded[name]), loaded[name].shape) == (dtype_name(a), a.shape), name
+        assert digest(loaded[name]) == digest(a), name
+
+
+def test_a_stage_about_to_be_stopped_puts_its_unreported_steps_on_disk_first(
+        tiny_model, tiny_dataset, tmp_path):
+    """A sandboxed worker in a long compute call is killed before it can let go of its ring in
+    order; it is asked to put the unreported steps on disk first, from another thread."""
+    import threading
+
+    c = build_compute(_spec(tiny_model, tiny_dataset), 0, 6, 6, ring_size=4,
+                      keep_path=lambda step: tmp_path / f"bundle_{step}.safetensors")
+    digests = {step: _remember(c, step) for step in range(1, 5)}
+    c.settle(2)                                             # 1 and 2 need not be kept
+    thread = threading.Thread(target=c.keep_unsettled)
+    thread.start()
+    thread.join()
+    assert _kept(tmp_path) == ["bundle_3.safetensors", "bundle_4.safetensors"]
+    assert digest(mx.load(str(tmp_path / "bundle_4.safetensors"))["out"]) == digests[4][1]
+    assert list(c.ring) == [1, 2, 3, 4]                     # the stage goes on until it stops
+
+
+def test_a_step_the_disk_would_not_take_is_still_handed_over(tiny_model, tiny_dataset, tmp_path,
+                                                             monkeypatch):
+    """A failed write dropped the step: a full disk during a reconnect cost an honest Mac the
+    epoch if that step was sampled. It is held in memory instead, written out if the disk takes
+    it at the end of the stage, and let go of once settled."""
+    from slashcompute.pipeline import stage
+
+    real = stage._write_bundle
+    full = {"disk": True}
+
+    def write(path, held, step):
+        if full["disk"] and path.parent == tmp_path:
+            raise OSError(28, "No space left on device")
+        real(path, held, step)
+
+    monkeypatch.setattr(stage, "_write_bundle", write)
+    c = build_compute(_spec(tiny_model, tiny_dataset), 0, 6, 6, ring_size=1,
+                      keep_path=lambda step: tmp_path / f"bundle_{step}.safetensors")
+    digests = {step: _remember(c, step) for step in range(1, 6)}
+    assert _kept(tmp_path) == []                            # nothing went to disk
+    full["disk"] = False                                    # it has room again when asked
+    dest = tmp_path / "asked" / "bundle_2.safetensors"
+    dest.parent.mkdir()
+    assert c.save_bundle(2, dest)
+    t = mx.load(str(dest))
+    assert (digest(t["x_in"]), digest(t["out"])) == digests[2]
+
+    c.settle(3)                                             # 1 and 3 need not be kept any more
+    c.release_ring()                                        # the stage ends: 4 and 5 go to disk
+    assert _kept(tmp_path) == ["asked", "bundle_4.safetensors", "bundle_5.safetensors"]
+    assert not c.save_bundle(3, tmp_path / "three.safetensors")

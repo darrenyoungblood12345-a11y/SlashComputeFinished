@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import signal
 import stat
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Iterable, Iterator, Optional
 
 import httpx
 
@@ -60,6 +63,11 @@ class StageSession:
         ``StageCompute.settle``)."""
         if self.compute is not None:
             self.compute.settle(step)
+
+    def keep_unsettled(self) -> None:
+        """The stage is about to be stopped (see ``StageCompute.keep_unsettled``)."""
+        if self.compute is not None:
+            self.compute.keep_unsettled()
 
     async def cancel(self) -> None:
         if self.task is not None and not self.task.done():
@@ -253,25 +261,48 @@ def _export_bundle(ctx: WorkerContext, msg: dict) -> dict:
     return {"type": "bundle", "job_id": job_id, "epoch": epoch, "step": step, "ok": ok}
 
 
-async def _serve_stdin(ctx: WorkerContext, reader: asyncio.StreamReader,
-                       answer: Callable[[dict], None]) -> None:
+def _serve_stdin(ctx: WorkerContext, lines: Iterable[bytes], answer: Callable[[dict], None],
+                 on_loop: Callable[..., object]) -> None:
     """What the daemon asks of or tells a sandboxed worker, one JSON line each on stdin:
     ``{"type":"drain"}``, ``{"type":"bundle","job_id":…,"epoch":…,"step":…}`` for a sampled
-    step, which is answered on stdout (see ``_export_bundle``), and
-    ``{"type":"settled","step":…}`` once the coordinator has had the reports up to a step."""
-    while line := await reader.readline():
+    step, which is answered on stdout (see ``_export_bundle``),
+    ``{"type":"settled","step":…}`` once the coordinator has had the reports up to a step, and
+    ``{"type":"release"}`` just before the worker is stopped.
+
+    It runs in a thread of its own. A compute call holds the stage's event loop, a minute or
+    more on a big model, and the steps held must not wait for it: a sampled step was reported
+    as no longer held while the worker still had it, and a worker stopped in the middle of a
+    call was killed with its unreported steps in memory. So what touches them is done here
+    (StageCompute keeps them behind a lock and writes them without MLX); a drain is the event
+    loop's, and ``on_loop`` hands it over."""
+    for line in lines:
         try:
             msg = json.loads(line)
         except ValueError:
             continue
         if not isinstance(msg, dict):
             continue
-        if msg.get("type") == "drain":
-            ctx.session.request_drain()
-        elif msg.get("type") == "bundle":
-            answer(_export_bundle(ctx, msg))
-        elif msg.get("type") == "settled" and type(msg.get("step")) is int:
-            ctx.session.settle(msg["step"])
+        try:
+            if msg.get("type") == "drain":
+                on_loop(ctx.session.request_drain)
+            elif msg.get("type") == "bundle":
+                answer(_export_bundle(ctx, msg))
+            elif msg.get("type") == "settled" and type(msg.get("step")) is int:
+                ctx.session.settle(msg["step"])
+            elif msg.get("type") == "release":
+                ctx.session.keep_unsettled()
+        except Exception:        # one request that failed must not end the thread
+            log.exception("handling %s from the daemon failed", msg.get("type"))
+
+
+def _lines(fd: int) -> Iterator[bytes]:
+    """The lines read from ``fd``, straight from the file descriptor (see ``write_line``)."""
+    rest = b""
+    while chunk := os.read(fd, 65536):
+        *lines, rest = (rest + chunk).split(b"\n")
+        yield from lines
+    if rest:
+        yield rest
 
 
 def _stdin_is_pipe() -> bool:
@@ -305,29 +336,44 @@ def _stdio_app() -> None:
         node_id=blob["node_id"], session=StageSession(),
     )
 
+    out = threading.Lock()           # whole lines only: the stdin thread answers on stdout too
+
+    def write_line(text: str) -> None:
+        # Straight to the file descriptor, as stdin is read: a thread left inside sys.stdout's
+        # (or sys.stdin's) buffered stream holds its lock, and the interpreter aborts on exit.
+        data = (text + "\n").encode()
+        with out:
+            while data:
+                data = data[os.write(sys.stdout.fileno(), data):]
+
     async def emit(msg) -> None:
-        print(dump(msg), flush=True)
+        write_line(dump(msg))
 
     def answer(reply: dict) -> None:
-        print(json.dumps(reply), flush=True)
+        write_line(json.dumps(reply))
 
     async def main() -> None:
-        requests = None
+        loop = asyncio.get_running_loop()
+        # The daemon stops a worker with SIGTERM. That ends the stage as a cancel ends an
+        # in-process one, so the steps it holds whose reports the coordinator has not
+        # acknowledged are left on disk (release_ring), where they can still be handed over.
+        loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+
+        def on_loop(fn, *args) -> None:
+            with contextlib.suppress(RuntimeError):      # the loop has closed: we are exiting
+                loop.call_soon_threadsafe(fn, *args)
+
         if _stdin_is_pipe():
-            reader = asyncio.StreamReader()
-            await asyncio.get_running_loop().connect_read_pipe(
-                lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-            requests = asyncio.create_task(_serve_stdin(ctx, reader, answer))
+            threading.Thread(target=_serve_stdin,
+                             args=(ctx, _lines(sys.stdin.fileno()), answer, on_loop),
+                             name="stdin", daemon=True).start()
         else:
             log.warning("stdin is not a pipe; this worker cannot be drained or asked for "
                         "sampled steps")
-        try:
-            await run_stage(ctx, emit)
-        finally:
-            if requests is not None:
-                requests.cancel()
+        await run_stage(ctx, emit)
 
-    asyncio.run(main())
+    with contextlib.suppress(asyncio.CancelledError):    # stopped (SIGTERM)
+        asyncio.run(main())
 
 
 if __name__ == "__main__":

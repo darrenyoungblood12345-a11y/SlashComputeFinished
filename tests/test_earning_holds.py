@@ -94,13 +94,15 @@ class Pool:
         # What an honest stage reports for a step whose rows are SEQ long.
         self.cost = stage_step_flops(self.job.profile, 0, layers, 2 * SEQ, SEQ, True)
 
-    async def join(self, node_id, token, mem=8 << 30):
+    async def join(self, node_id, token, mem=8 << 30, session=None):
+        """Register ``node_id``; with ``session``, in a reliable session (the same one again
+        resumes it)."""
         async def send(msg):
             self.sent.setdefault(node_id, []).append(msg)
 
         await self.core.on_register(P.Register(
             node_id=node_id, name=node_id, device=_device(mem), data_host="127.0.0.1",
-            data_port=9700, gpu_percent=50, session_token=token), send)
+            data_port=9700, gpu_percent=50, session_token=token, session_id=session), send)
         self.core.registry.get(node_id).canary_passed = True
         return self.core.registry.get(node_id)
 
@@ -402,10 +404,10 @@ class _BundleEndpoint:
         self.pool.core.verification.store_bundle(path.split("/")[2], data)
 
 
-def _worker_agent(pool, tmp_path, monkeypatch, endpoint):
-    """The worker's agent: its stage still holds every step, its uploads go to ``endpoint`` and
-    its reports straight to the coordinator. Its pauses between tries (2, 4, 8, 16, then every
-    15 s) take 0.01 s each here."""
+def _worker_agent(pool, tmp_path, monkeypatch, endpoint, session=None):
+    """The worker's agent: its stage still holds every step (or what ``session`` holds), its
+    uploads go to ``endpoint`` and its reports straight to the coordinator. Its pauses between
+    tries (2, 4, 8, 16, then every 15 s) take 0.01 s each here."""
     from slashcompute.agent import daemon as agent
 
     monkeypatch.setattr(agent, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (0.01, 0.01, 0.01, 0.01))
@@ -430,7 +432,7 @@ def _worker_agent(pool, tmp_path, monkeypatch, endpoint):
     worker._stage = agent._Stage(P.StageAssignment(
         job_id=pool.job.id, epoch=1, stage_idx=0, num_stages=1, layer_start=0, layer_end=layers,
         num_layers=layers, spec=pool.job.spec, checkpoint_every=25, verify_ring_size=8),
-        session=Ring())
+        session=session or Ring())
     return worker
 
 
@@ -515,17 +517,214 @@ async def test_a_bundle_upload_the_coordinator_turns_down_is_not_tried_again(
     assert pool.book() == pytest.approx(before)
 
 
-async def test_a_node_that_leaves_with_a_sampled_step_is_not_paid_for_it(pool):
+@pytest.mark.parametrize("disk", ["has room", "is full while it is cut off"])
+async def test_a_step_sampled_before_a_long_reconnect_is_still_handed_over_and_paid(
+        pool, tmp_path, monkeypatch, disk):
+    """An agent kept at most 72 steps whose reports had not been acknowledged (8 in memory, 64
+    on disk), and dropped any the disk would not take. Cut off for longer than that, or with a
+    full disk, an honest Mac asked for an older step had nothing to hand over and lost the epoch
+    so far. Here the stage computes 97 more steps before the request reaches it."""
+    from slashcompute.agent.worker import StageSession, bundle_path
+    from slashcompute.pipeline import stage as stage_mod
+    from slashcompute.pipeline.local import build_compute
+    from slashcompute.pipeline.stage import RingEntry
+
     core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    session = StageSession()
+    worker = _worker_agent(pool, tmp_path, monkeypatch, _BundleEndpoint(pool), session=session)
+    job_dir, layers = worker.opt.paths.job_dir(pool.job.id, 1), pool.job.profile.num_layers
+    compute = session.compute = build_compute(pool.job.spec, 0, layers, layers, ring_size=8,
+                                              keep_path=lambda step: bundle_path(job_dir, step))
+    write, full = stage_mod._write_bundle, {"now": disk != "has room"}
+
+    def write_bundle(path, held, step):
+        if full["now"]:
+            raise OSError(28, "No space left on device")
+        write(path, held, step)
+
+    monkeypatch.setattr(stage_mod, "_write_bundle", write_bundle)
+
+    def compute_step(step):
+        t = pool.tensors(step)
+        compute.remember(step, RingEntry(t["x_in"], t["out"], compute.current_adapters()))
+
+    for step in (1, 2, 3):
+        compute_step(step)
+        await pool.step(step)                                  # read just before the drop
+    for step in range(4, 101):                                 # none of these acknowledged
+        compute_step(step)
+    full["now"] = False                                        # room again by the time it is asked
+    vid = await _asked(pool, worker, 2)                        # the request held back for it
+    assert pool.status(vid) == "queued"
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+def _no_canaries(core):
+    """Keep the checker free for replays: no canary falls due while a test ticks."""
+    core.cfg.canary_interval_s = 1e12
+
+
+def _longest_wait_over(core):
+    """Every wait for a bundle has run out: the full one, and what a node is given on top to
+    be noticed gone, reconnect or come back."""
+    core.cfg.verify_fetch_timeout_s = core.cfg.heartbeat_timeout_s = 0.0
+    core.cfg.reconnect_grace_s = 0.0
+
+
+async def test_the_wait_for_a_bundle_starts_when_the_node_has_the_request(pool):
+    """The wait counted from the sampling. A request that sat in the coordinator's outbox while
+    the node reconnected used the node's time up before it ever had it, and the Mac lost the
+    epoch so far for a bundle it would have handed over at once."""
+    core, credits = pool.core, pool.core.credits
+    _no_canaries(core)
+    await pool.join("worker", pool.host_token, session="s")   # an agent with a reliable session
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    await core.on_disconnect("worker")                         # dropped; its place is held
+    vid = await pool.sample(2)
+    assert not [m for m in pool.sent["worker"] if isinstance(m, P.VerifyFetch)]
+    core.db.update(Verification, vid, created_at=now() - 150)  # longer ago than the 120 s wait
+    await core.verification.tick()
+    assert pool.status(vid) == "fetching"                      # none of that was the node's time
+
+    await pool.join("worker", pool.host_token, session="s")   # it resumes its session
+    [fetch] = [m for m in pool.sent["worker"] if isinstance(m, P.VerifyFetch)]
+    await core.handle("worker", P.Ack(upto=fetch.seq))         # and its agent has the request
+    await core.verification.tick()
+    assert pool.status(vid) == "fetching"
+    await pool.hand_over(vid, 2)
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_node_that_has_the_request_and_does_not_answer_still_loses_what_it_did(pool):
+    """Counting from when the node has the request is no way out of it: a node that has it and
+    lets the wait run out is refused with a strike, as before, and one that never acknowledges
+    it is refused once the longest wait is over (the second refusal, so it is caught)."""
+    core = pool.core
+    await pool.join("worker", pool.host_token, session="s")
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    acked, withheld = await pool.sample(1), await pool.sample(2)
+    [fetch] = [m for m in pool.sent["worker"]
+               if isinstance(m, P.VerifyFetch) and m.verify_id == acked]
+    await core.handle("worker", P.Ack(upto=fetch.seq))         # it has the first request only
+    core.cfg.verify_fetch_timeout_s = 0.0
+    await core.verification.tick()
+    await core.verification.tick()
+    assert (pool.status(acked), pool.status(withheld)) == ("refused", "fetching")
+    assert pool.spent() == pytest.approx(0.0)                  # the hold so far, as before
+    assert core.registry.get("worker").canary_passed is True   # one strike
+    _longest_wait_over(core)
+    await core.verification.tick()
+    assert pool.status(withheld) == "refused"
+    assert core.registry.get("worker").canary_passed is False  # two: caught
+    assert pool.job.current.closed and pool.hold().status == "forfeited"
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_node_that_leaves_with_a_sampled_step_and_stays_away_is_not_paid_for_it(pool):
+    """Leaving costs what it did: what the node was held for so far, and no strike. It is no
+    longer refused the moment it is gone, so a node that comes back can still hand over."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
     await pool.step(1)
     await pool.step(2)
     core.registry.get("worker").assignment = None
     one, two = await pool.sample(1), await pool.sample(2)
     await core.recovery.on_node_lost("worker", "disconnected")
+    await core.verification.tick()
+    assert (pool.status(one), pool.status(two)) == ("fetching", "fetching")
+    _longest_wait_over(core)
+    await core.verification.tick()
     assert (pool.status(one), pool.status(two)) == ("refused", "refused")
     assert pool.spent() == pytest.approx(0.0)
     assert pool.hold().status == "held"                         # leaving is not cheating
     assert credits.lifetime_earned(pool.host.id) == 0.0
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_node_back_a_little_late_is_asked_again_and_paid(pool):
+    """Its reconnect window ran out and it was refused on the spot, though its agent still had
+    the bundle: a Mac whose network dropped for a minute and a bit lost the epoch so far. It is
+    asked again when it registers anew, with the wait that is left."""
+    core, credits = pool.core, pool.core.credits
+    _no_canaries(core)
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    vid = await pool.sample(2)
+    await core.recovery.on_node_lost("worker", "did not reconnect within 60s")
+    await core.verification.tick()
+    assert pool.status(vid) == "fetching"
+    del pool.sent["worker"]
+    await pool.join("worker", pool.host_token, session="after")   # back, in a new session
+    await core.verification.tick()
+    [again] = [m for m in pool.sent["worker"] if isinstance(m, P.VerifyFetch)]
+    cfg = core.cfg
+    assert (again.verify_id, again.step) == (vid, 2)
+    assert 0 < again.wait_s <= (cfg.heartbeat_timeout_s + cfg.reconnect_grace_s
+                                + cfg.verify_fetch_timeout_s)
+    await core.verification.tick()
+    assert [m for m in pool.sent["worker"] if isinstance(m, P.VerifyFetch)] == [again]   # once
+    await pool.hand_over(vid, 2)
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_an_older_agent_asked_again_after_leaving_costs_what_leaving_cost(pool):
+    """An agent from before this lets go of what it kept when it comes back in a new session.
+    Asked again, it says the bundles are gone, and that costs what leaving cost: the hold so far,
+    and no strike (two of them here, which would otherwise have it caught)."""
+    core = pool.core
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    one, two = await pool.sample(1), await pool.sample(2)
+    await core.recovery.on_node_lost("worker", "did not reconnect within 60s")
+    await pool.join("worker", pool.host_token, session="after")
+    await core.verification.tick()
+    for vid, step in ((one, 1), (two, 2)):
+        await pool.hand_over(vid, step, error="bundle no longer held")
+    assert (pool.status(one), pool.status(two)) == ("refused", "refused")
+    assert pool.spent() == pytest.approx(0.0)
+    assert pool.hold().status == "held"
+    assert core.registry.get("worker").canary_passed is True
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_saying_every_sampled_step_is_gone_does_not_pay(pool):
+    """A node that made its steps up cannot hand a sampled one over, and no reason it gives
+    changes what that costs: "did not answer in time" is a reason too. The one way to lose a
+    bundle without blame is to take the step's report back before it is read, and a step whose
+    report never arrives is never paid."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3, 4):
+        await pool.step(step)
+    for step in (2, 4):
+        vid = await pool.sample(step)
+        await pool.hand_over(vid, step, error="the stage did not answer in time")
+        assert pool.status(vid) == "refused"
+    assert core.registry.get("worker").canary_passed is False
+    pool.end_epoch()
+    core.verification.settle_holds()
+    assert credits.lifetime_earned(pool.host.id) == 0.0
+    assert pool.spent() == pytest.approx(0.0)
+    assert pool.book() == pytest.approx(before)
 
 
 async def test_a_replay_nobody_can_run_is_dropped_and_the_rest_is_paid(pool):
@@ -2028,6 +2227,32 @@ async def test_a_node_caught_in_an_earlier_epoch_has_no_step_to_keep_back(pool):
     await pool.hand_over(again, 1, error="bundle no longer held")
     assert core.registry.get("worker").canary_passed is False
     assert job.current.closed
+
+
+async def test_a_step_a_node_left_with_is_no_strike_in_a_later_epoch_whatever_its_agent_says(pool):
+    """Leaving with a sampled step costs the hold so far and no strike, in the job's later epochs
+    too. A node back in a new session is asked again, and an older agent then answers that the
+    bundle is gone: that is on record as leaving, not as a step kept back, so a step it does
+    keep back in the next epoch is its first strike in the job and not its second."""
+    from slashcompute.coordinator.verification import LEFT_DETAIL
+
+    core, job = pool.core, pool.job
+    await pool.step(1)
+    gone = await pool.sample(1)
+    await core.recovery.on_node_lost("worker", "did not reconnect within 60s")
+    await pool.join("worker", pool.host_token, session="after")
+    await core.verification.tick()                              # asked again
+    await pool.hand_over(gone, 1, error="bundle no longer held")
+    assert pool.status(gone) == "refused"
+    assert core.db.get(Verification, gone).detail == f"{LEFT_DETAIL} (bundle no longer held)"
+
+    epoch = _next_epoch(pool)
+    await _report(pool, epoch, 1)
+    kept = await core.verification.request_replay(job, "worker", epoch, 0, 1)
+    await pool.hand_over(kept, 1, error="bundle no longer held")
+    assert pool.status(kept) == "refused"
+    assert core.registry.get("worker").canary_passed is True    # one kept back, not two
+    assert not job.current.closed
 
 
 async def test_an_honest_node_that_crashes_once_loses_only_the_steps_after_the_checkpoint(pool):

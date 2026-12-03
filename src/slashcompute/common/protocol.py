@@ -149,8 +149,12 @@ class VerifyBundleReady(Msg):
     path: Optional[str] = None  # local to the worker; None if no longer held
     error: Optional[str] = None
     # Why there is no bundle, when ``error`` is set. A plain str, so a kind added later still
-    # parses; a coordinator takes None (older agents, and errors that fit no kind) and any kind
-    # it does not know as a step not handed over.
+    # parses; a coordinator takes None (older agents, and errors that fit no kind, such as a
+    # stage that did not answer in time) and any kind it does not know as a step not handed
+    # over. No kind excuses that: an agent keeps a step's bundle from its report until the
+    # report is acknowledged, and a sampled one until it is handed over, and one it loses
+    # before the coordinator has read the step's report it takes back with the report (the
+    # step is then neither paid nor asked for).
     #   "not_held"     the agent does not have the step's bundle (any more).
     #   "unreachable"  it has the bundle, but its upload could not reach the coordinator,
     #                  retried until shortly before ``VerifyFetch.wait_s`` ran out. The
@@ -224,9 +228,13 @@ class VerifyFetch(Msg):
     epoch: int
     stage_idx: int
     step: int
-    # How many seconds the coordinator will still wait for the bundle, counted from when it
-    # sent this message (None from older coordinators). An agent that cannot reach it keeps
-    # trying the upload until shortly before then; without it, on a fixed, shorter schedule.
+    # How many seconds the coordinator will still wait for the bundle, counted from when the
+    # agent gets this message (None from older coordinators, whose wait ran from the sending).
+    # The coordinator starts that wait once the agent has acknowledged the request, so time it
+    # spent waiting for the agent to reconnect is not counted; it sends the request again, with
+    # what is left, to an agent that comes back in a new session. An agent that cannot reach it
+    # keeps trying the upload until shortly before then; without it, on a fixed, shorter
+    # schedule.
     wait_s: Optional[float] = None
 
 

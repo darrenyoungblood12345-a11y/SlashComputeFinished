@@ -6,9 +6,12 @@ stage *input* is kept per microbatch, never the intermediate activations.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
+import struct
+import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -23,13 +26,17 @@ from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 from slashcompute.pipeline.lora import adapter_weights, filter_layers, load_adapter_weights
 from slashcompute.pipeline.shard import ShardModule
-from slashcompute.transport.serialization import dtype_name, from_numpy, to_numpy
+from slashcompute.transport.serialization import dtype_name, to_numpy
 
 log = logging.getLogger(__name__)
 
-# Steps waiting on disk for the coordinator to have their report (see StageCompute.remember).
-# Beyond this many the oldest give way: an agent cut off for that long has lost its stage anyway.
-MAX_KEPT_STEPS = 64
+# The safetensors names of the dtypes a held step can have (by their MLX names). Not float64:
+# MLX does not read it back, so such a step is not written, as it was not before.
+_SAFETENSORS_DTYPES = {
+    "bool": "BOOL", "uint8": "U8", "int8": "I8", "uint16": "U16", "int16": "I16",
+    "uint32": "U32", "int32": "I32", "uint64": "U64", "int64": "I64",
+    "float16": "F16", "bfloat16": "BF16", "float32": "F32",
+}
 
 
 def token_losses(logits: mx.array, targets: mx.array, mask: mx.array) -> mx.array:
@@ -69,12 +76,25 @@ def _to_host(a: mx.array) -> tuple[np.ndarray, str]:
 
 def _write_bundle(path: Path, held: HeldEntry, step: int) -> None:
     """Write a held step as a bundle file, complete or not at all: the agent may be looking
-    for it. (The temp name keeps the extension: mx.save_safetensors appends one otherwise.)"""
-    tensors = {k: from_numpy(a, name) for k, (a, name) in held.items()}
+    for it. The safetensors layout is written from the host copies with numpy alone, no MLX: a
+    sandboxed worker saves a sampled step from its stdin thread while a compute call holds its
+    event loop (``worker._serve_stdin``), and MLX must not be driven from two threads."""
+    header: dict = {"__metadata__": {"step": str(step)}}
+    arrays, offset = [], 0
+    for name, (a, dtype) in held.items():   # tobytes() is in C order whatever the layout
+        header[name] = {"dtype": _SAFETENSORS_DTYPES[dtype], "shape": list(a.shape),
+                        "data_offsets": [offset, offset + a.nbytes]}
+        arrays.append(a)
+        offset += a.nbytes
+    head = json.dumps(header, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 8)          # the tensors start 8-byte aligned
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{uuid.uuid4().hex}.{path.name}")
     try:
-        mx.save_safetensors(str(tmp), tensors, metadata={"step": str(step)})
+        with open(tmp, "wb") as f:
+            f.write(struct.pack("<Q", len(head)) + head)
+            for a in arrays:
+                f.write(a.tobytes())
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -94,7 +114,12 @@ class StageCompute:
         self.keep_path = keep_path
         self.settled = 0                # the coordinator has had every report up to this step
         self._kept: OrderedDict[int, Path] = OrderedDict()
+        # Steps that were to be kept on disk, but the disk would not take them: held here.
+        self._unwritten: OrderedDict[int, HeldEntry] = OrderedDict()
         self._asked: set[int] = set()   # steps a bundle was asked for: their files stay
+        # The steps held (ring, _kept, _unwritten, _asked, settled) are also used from a
+        # sandboxed worker's stdin thread (save_bundle, settle, keep_unsettled).
+        self._lock = threading.Lock()
 
     @property
     def is_first(self) -> bool:
@@ -179,42 +204,65 @@ class StageCompute:
         coordinator has had its report (``settle``) goes to disk instead of being dropped:
         the coordinator picks the steps it samples when their reports arrive, and reports
         wait while the agent is reconnecting. A step dropped in that time was one an honest
-        node could not hand over."""
-        self.ring[step] = {k: _to_host(v) for k, v in entry.bundle().items()}
-        while len(self.ring) > self.ring_size:
-            self._push_out(*self.ring.popitem(last=False))
+        node could not hand over, so none is, however many there are: what bounds them is how
+        long reports can go unacknowledged, and the agent stops its stage once the coordinator
+        would no longer pick its session up again. A step the disk will not take (full, or
+        failing) is held in memory instead."""
+        held = {k: _to_host(v) for k, v in entry.bundle().items()}
+        with self._lock:
+            self.ring[step] = held
+            while len(self.ring) > self.ring_size:
+                self._push_out(*self.ring.popitem(last=False))
 
     def _push_out(self, step: int, held: HeldEntry) -> None:
+        """Keep a step that leaves memory on disk until it is settled (the lock is held)."""
         if step <= self.settled or self.keep_path is None:
             return
         path = self.keep_path(step)
         try:
             _write_bundle(path, held, step)
-        except Exception:        # the stage goes on; this step can no longer be handed over
-            log.exception("could not keep the bundle of step %d", step)
+        except Exception:        # the stage goes on, and the step stays in memory
+            log.exception("could not keep the bundle of step %d on disk; holding it in memory",
+                          step)
+            self._unwritten[step] = held
             return
+        self._unwritten.pop(step, None)
         self._kept[step] = path
-        while len(self._kept) > MAX_KEPT_STEPS:
-            self._drop_kept(next(iter(self._kept)))
 
     def _drop_kept(self, step: int) -> None:
         path = self._kept.pop(step)
         if step not in self._asked:
             path.unlink(missing_ok=True)
 
+    def keep_unsettled(self) -> None:
+        """The stage is about to be stopped: put the steps in the ring whose reports the
+        coordinator has not acknowledged on disk now, as release_ring would, in case the stage
+        does not get that far. They stay in the ring as well. No MLX, like save_bundle."""
+        with self._lock:
+            for step, held in list(self.ring.items()):
+                if step not in self._kept:
+                    self._push_out(step, held)
+
     def settle(self, step: int) -> None:
         """The coordinator has had the report of every step up to ``step``: any of them it
         samples has been asked for by now, so the others need not be kept past the ring."""
-        self.settled = max(self.settled, step)
-        for old in [k for k in self._kept if k <= self.settled]:
-            self._drop_kept(old)
+        with self._lock:
+            self.settled = max(self.settled, step)
+            for old in [k for k in self._kept if k <= self.settled]:
+                self._drop_kept(old)
+            for old in [k for k in self._unwritten if k <= self.settled]:
+                del self._unwritten[old]
 
     def release_ring(self) -> None:
         """The stage is over. Steps the coordinator has not had the report of may still be
-        sampled: they go to disk, where the agent can hand them over. The rest is dropped."""
-        for step, held in self.ring.items():
-            self._push_out(step, held)
-        self.ring.clear()
+        sampled: they go to disk, where the agent can hand them over (those the disk would not
+        take before are tried again). The rest is dropped."""
+        with self._lock:
+            held = sorted({**self._unwritten, **self.ring}.items())
+            self.ring.clear()
+            for step, entry in held:
+                if step not in self._kept:       # not already put there (keep_unsettled)
+                    self._push_out(step, entry)
         mx.clear_cache()
 
     def current_adapters(self) -> dict[str, mx.array]:
@@ -223,17 +271,19 @@ class StageCompute:
         return adapter_weights(self.shard)
 
     def save_bundle(self, step: int, path: Path) -> bool:
-        """Write what a replay of ``step`` needs to ``path``. False if the step is not held."""
-        held = self.ring.get(step)
+        """Write what a replay of ``step`` needs to ``path``. False if the step is not held.
+        Safe to call from another thread than the one computing (no MLX)."""
+        with self._lock:
+            held = self.ring.get(step)
+            if held is None:
+                held = self._unwritten.get(step)
+            kept = self._kept.get(step) if held is None else None
+            if held is None and (kept is None or not kept.is_file()):
+                return False
+            self._asked.add(step)     # from here on its file stays, settled or not
         if held is not None:
-            self._asked.add(step)
             _write_bundle(path, held, step)
-            return True
-        kept = self._kept.get(step)
-        if kept is None or not kept.is_file():
-            return False
-        self._asked.add(step)
-        if kept != path:
+        elif kept != path:
             shutil.copyfile(kept, path)
         return True
 
