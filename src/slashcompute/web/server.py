@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import time
 import traceback
 import webbrowser
@@ -14,7 +15,7 @@ from dataclasses import asdict, fields, replace
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import anyio
 import httpx
@@ -68,6 +69,9 @@ DRAIN_LIMIT = 4 << 20           # how much of a refused upload to take so the br
 LIST_FROM = "x-compute-list-from"
 # The pool every relayed answer was read from, as the window knows it (READ_FROM is how its list gets LIST_FROM).
 READ_FROM = "x-compute-read-from"
+# What a header can't carry: characters beyond Latin-1 (a lone surrogate is no character, and is left as it is).
+# app.js's poolHeader uses the same class.
+_BEYOND_LATIN_1 = re.compile(r"[^\x00-\xff\ud800-\udfff]+")
 OTHER_POOL = ("Nothing was changed: that list of models is from another pool, and /compute now points at a "
               "different one. Look at the list again.")
 OTHER_POOL_UPLOAD = ("Nothing was uploaded: /compute now points at a different pool than the one on screen. "
@@ -230,12 +234,20 @@ def _cookie_response(r) -> Response:
     return resp
 
 
+def _pool_header(address: str) -> str:
+    """A pool address as READ_FROM and LIST_FROM carry it, both ways: each run of characters a header can't
+    carry (beyond Latin-1: a CJK or emoji hostname) percent-encoded as UTF-8, the rest as it is. Every address a
+    header could carry before is sent byte for byte as before, so a window and a shell of different versions
+    still agree on it. The window encodes the same way (poolHeader in app.js) and both compare encoded forms."""
+    return _BEYOND_LATIN_1.sub(lambda run: quote(run.group(), safe=""), address)
+
+
 def _read_from(resp: Response, here: str) -> Response:
-    """Say which pool an answer was read from (READ_FROM). An address a header can't carry is left out:
-    the window then takes the answer as from no pool in particular, and builds no list from it."""
+    """Say which pool an answer was read from (READ_FROM), as _pool_header writes it. Only an address holding
+    a lone surrogate (no hostname does) is still left out: the window then says it can't tell whose list it is."""
     with contextlib.suppress(UnicodeEncodeError):
-        if here and here.encode("latin-1"):
-            resp.headers[READ_FROM] = here
+        if here:
+            resp.headers[READ_FROM] = _pool_header(here)
     return resp
 
 
@@ -447,11 +459,11 @@ def create_shell(launcher: Optional[Launcher] = None,
         (``here``) or nowhere. The window's status can be a poll old, and the pool these settings point at
         now may run an older /compute that deletes by name whatever the change names, so the shell, always
         the window's own version, checks. A request that names no list (a script) goes as before; an empty
-        address on either side matches nothing."""
+        address on either side matches nothing. The header holds the address as _pool_header writes it."""
         listed = request.headers.get(LIST_FROM)
         if listed is None:
             return
-        if not listed or not here or listed != here:
+        if not listed or not here or listed != _pool_header(here):
             raise HTTPException(409, message)
 
     async def inference_base(s: LauncherSettings) -> str:

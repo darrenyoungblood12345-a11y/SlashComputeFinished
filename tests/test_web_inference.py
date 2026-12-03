@@ -438,7 +438,7 @@ def test_every_answer_the_shell_relays_says_which_pool_it_read_it_from(tmp_path)
     comes from the shell: each relayed answer names the address it was read from (X-Compute-Read-From),
     as the window knows that pool (this Mac's LAN address when hosting, never the loopback the shell
     dials), from the settings that request was sent with. A refusal read nothing and names nothing; an
-    address a header can't carry is left out rather than failing the answer."""
+    address a header can't carry as it is (a CJK hostname) is named percent-encoded, not left out."""
     class Dialled(OlderPool):
         def answer(self, method, url, **kw):
             self.dialled = url
@@ -465,7 +465,7 @@ def test_every_answer_the_shell_relays_says_which_pool_it_read_it_from(tmp_path)
                    headers={"X-Compute-List-From": "http://10.0.0.8:8765"})
         assert r.status_code == 409 and read_from not in r.headers
         launcher.save_settings(LauncherSettings(mode="join", url="池.local"))
-        assert read()[:2] == (200, None)
+        assert read()[:2] == (200, "http://%E6%B1%A0.local:8765")
 
 
 def test_upload_too_big_for_any_pool_is_refused_with_a_reason(tmp_path):

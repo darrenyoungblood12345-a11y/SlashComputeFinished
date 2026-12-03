@@ -53,7 +53,7 @@ const state = {
   terms: "",
   llm: {
     net: null,          // /inference/status
-    netFor: "",         // the pool the shell read it from (READ_FROM): acted on only while the app points there
+    netFor: "",         // the pool the shell read it from (READ_FROM, encoded): acted on only while the app points there
     models: [],         // /v1/models: servable right now
     model: "",
     messages: [],       // {role, content, meta?, error?}
@@ -100,7 +100,13 @@ function timeoutFor(path, opts) {
 // The shell names the pool it read every answer it relays from, as this page knows pools (coordinator_url).
 const READ_FROM = "x-compute-read-from";
 
-// `opts.from`, a list: the answer's READ_FROM is added to it ("" when the shell names no pool).
+// A pool address as READ_FROM and LIST_FROM carry it: each run of characters a header can't carry (beyond
+// Latin-1: a CJK or emoji hostname) percent-encoded as UTF-8, the rest as it is, so every address a header
+// could carry before goes byte for byte as before. The shell encodes the same way (_pool_header in
+// web/server.py); the two compare encoded forms. Encoding twice changes nothing.
+const poolHeader = (address) => String(address || "").replace(/[^\x00-\xff\ud800-\udfff]+/gu, encodeURIComponent);
+
+// `opts.from`, a list: the answer's READ_FROM, as the shell encoded it, is added to it ("" when it names no pool).
 async function api(path, opts = {}) {
   const ms = timeoutFor(path, opts);
   const rest = { ...opts };
@@ -1004,7 +1010,7 @@ const OLDER_POOL_REMOVE = "This pool's coordinator runs an older /compute: updat
 function catalogLock() {
   if (!state.ov) return "The /compute service on this Mac is not answering: models can't be changed until it is back.";
   const l = state.llm;
-  if (l.net && (l.netFor || "") !== (status().coordinator_url || "")) return "This list is from another pool: it reloads in a moment.";
+  if (l.net && (l.netFor || "") !== poolHeader(status().coordinator_url)) return "This list is from another pool: it reloads in a moment.";
   return "";
 }
 
@@ -1027,7 +1033,7 @@ const LIST_FROM = "x-compute-list-from";
 
 async function postFromList(path, body, from) {
   try {
-    return await api(path, { method: "POST", body: JSON.stringify(body), headers: { [LIST_FROM]: from } });
+    return await api(path, { method: "POST", body: JSON.stringify(body), headers: { [LIST_FROM]: poolHeader(from) } });
   } catch (e) {
     if (e.status === 409) {
       dropLlm();
@@ -1049,14 +1055,18 @@ function llmNodeState(st) {
 
 // The list is labelled with the pool the shell says it read it from, not the one this page's status (a poll
 // old, maybe) names: catalogLock keeps it locked until the two agree. Two reads from two pools (the shell
-// moved between them), or one it names no pool for, make no list: the next poll reads again.
+// moved between them) make no list: the next poll reads again. A read it names no pool for makes none either,
+// and says so: the shell names every pool it can reach, so that is not a blip.
+const UNNAMED_LIST = "/compute did not say which pool its list of models came from.";
+
 async function loadLlm() {
   const l = state.llm;
   const from = [];
   try {
     const net = await api("/api/coord/inference/status", { from });
     const models = ((await api("/api/coord/v1/models", { from })) || {}).data || [];
-    if (!from[0] || from[0] !== from[1]) return;
+    if (!from[0] || !from[1]) throw new Error(UNNAMED_LIST);
+    if (from[0] !== from[1]) return;
     l.net = net;
     l.netFor = from[0];
     l.models = models;
@@ -1560,6 +1570,8 @@ async function sendChat() {
   }
 }
 
+const UPLOAD_NOT_STARTED = "Upload failed: this window could not start sending the file.";
+
 function uploadModel(file) {
   const l = state.llm;
   if (l.upload) return setMsg("#l-upmsg", `Still sending ${l.upload.name}; one upload at a time.`, "bad");
@@ -1580,12 +1592,6 @@ function uploadModel(file) {
   setText("#l-file-name", file.name);
   setMsg("#l-upmsg", tooBig, tooBig ? "warn" : "");
   const xhr = new XMLHttpRequest();   // fetch() has no upload progress
-  // The name travels as a query parameter (any Unicode); the header stays for older shells, but
-  // only when it can carry the name (headers take ASCII).
-  xhr.open("POST", `/api/models/upload?name=${encodeURIComponent(file.name)}`);
-  xhr.withCredentials = true;
-  if (/^[\x20-\x7e]+$/.test(file.name)) xhr.setRequestHeader("x-filename", file.name);
-  xhr.setRequestHeader(LIST_FROM, status().coordinator_url || "");   // it replaces a model of that name there
   xhr.upload.onprogress = (e) => { if (e.lengthComputable && l.upload) { l.upload.pct = e.loaded / e.total; renderLlm(); } };
   // Every byte is sent: the coordinator now reads the GGUF and pushes it to the heads.
   xhr.upload.onload = () => { if (l.upload) { l.upload.pct = 1; l.upload.processing = true; renderLlm(); } };
@@ -1613,7 +1619,17 @@ function uploadModel(file) {
   xhr.onerror = () => fail("Upload failed: the pool is not reachable.");
   xhr.onabort = () => fail("Upload cancelled.");
   xhr.ontimeout = () => fail("Upload timed out before the pool answered.");
-  xhr.send(file);
+  try {   // a request this window can't start (a header it can't send) must not leave the upload on its way
+    // The name travels as a query parameter (any Unicode); the header stays for older shells, but
+    // only when it can carry the name (headers take ASCII).
+    xhr.open("POST", `/api/models/upload?name=${encodeURIComponent(file.name)}`);
+    xhr.withCredentials = true;
+    if (/^[\x20-\x7e]+$/.test(file.name)) xhr.setRequestHeader("x-filename", file.name);
+    xhr.setRequestHeader(LIST_FROM, poolHeader(status().coordinator_url));   // it replaces a model of that name there
+    xhr.send(file);
+  } catch {
+    return fail(UPLOAD_NOT_STARTED);
+  }
   renderLlm();
 }
 
