@@ -250,6 +250,22 @@ memory if the disk will not take them. A worker answers a request for a sampled 
 also in the middle of a long compute call, and a worker that is stopped leaves its unreported
 steps on disk first. Stop waits up to 10 s for the coordinator to ask for the last steps.
 
+**A job stops making progress, and an agent's log says `holding step N back`.** What a stage
+keeps for steps the coordinator has not acknowledged is limited:
+`SLASHCOMPUTE_VERIFY_KEEP_DISK_BYTES` (4 GiB) on disk, `SLASHCOMPUTE_VERIFY_KEEP_MEMORY_BYTES`
+(512 MiB) in memory for those the disk would not take, and it leaves
+`SLASHCOMPUTE_VERIFY_KEEP_FREE_DISK_BYTES` (2 GiB) free on that disk for its checkpoints. When its
+next step would pass one of them, the stage holds that step back until acknowledgements free room
+(the log then says `step N held back for Ns`), rather than fill the Mac and lose the stage. It
+lets go of nothing, a Stop or a cancel still stops it, and the other stages of the job wait for
+it. A coordinator that keeps up leaves nothing past the last 8 steps
+(`SLASHCOMPUTE_VERIFY_RING_SIZE`), so this means the Mac is cut off from the coordinator (its stage
+is stopped after `SLASHCOMPUTE_RECONNECT_GRACE_S`, as before), the coordinator is far behind in
+reading its messages (see the coordinator's log), or the Mac's disk is nearly full (free some
+space). A stage held back for longer than `SLASHCOMPUTE_PEER_TIMEOUT_S` (600 s) is given up on by
+its neighbours: the epoch ends as if the first of them had stopped with an error (that Mac is not
+paid for its steps after the last checkpoint), and the job resumes from that checkpoint.
+
 A step whose bundle an agent loses anyway before the coordinator has read its report (its worker
 crashed or was killed while the Mac was cut off) is taken back with its report: the agent's log
 says `the bundle of step N is gone`, and that step is neither paid nor checked, with nothing else

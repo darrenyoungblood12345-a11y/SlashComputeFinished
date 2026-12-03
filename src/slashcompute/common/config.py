@@ -98,6 +98,17 @@ class EngineConfig:
     # GPU fp32 vs NumPy reference; zeros/random still fail (~1.0).
     canary_rel_tolerance: float = 0.5
     verify_ring_size: int = 8
+    # A stage keeps what a replay of a step needs until the coordinator has acknowledged the
+    # step's report: past the ring on disk, or in memory where the disk will not take it. If
+    # acknowledgements fall so far behind that the next step would keep more than this, or
+    # leave less than verify_keep_free_disk_bytes free on that disk (its checkpoints go there
+    # too), the stage holds that step back until they catch up. Nothing kept is let go for it.
+    # This Mac's own settings, read by its agent. A step weighs a few MB (24 MB on a 7B model's
+    # middle stage, 53 MB at most in the catalog: 80 steps on disk, 10 in memory), and
+    # acknowledgements that keep up hold none past the ring.
+    verify_keep_disk_bytes: int = 4 * 1024**3
+    verify_keep_memory_bytes: int = 512 * 1024**2
+    verify_keep_free_disk_bytes: int = 2 * 1024**3
     # A node asked for a sampled step's bundle has this long to upload it.
     verify_fetch_timeout_s: float = 120.0
     # A node that keeps back this many sampled steps of one epoch is treated like one whose

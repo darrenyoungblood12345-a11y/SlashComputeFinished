@@ -30,7 +30,9 @@ its replay passed:
   gives. A step is sampled when its report is read, and an agent keeps every step's bundle from
   its report on until the coordinator has acknowledged that report, and a sampled one until it
   is handed over: however many there are, across reconnects and a new session, on disk or, if
-  the disk will not take it, in memory. So there is nothing honest about not having it once
+  the disk will not take it, in memory. When keeping one more would pass the agent's limits
+  (``verify_keep_*``), its stage holds its next step back until acknowledgements free room,
+  rather than let one go or fill the Mac. So there is nothing honest about not having it once
   the report was read, and a step that could be dodged by stopping first would never be
   checked. An agent that loses a bundle before that (its worker crashed, say) takes the step's
   report back unread: that step is neither paid nor sampled, which is decided before sampling

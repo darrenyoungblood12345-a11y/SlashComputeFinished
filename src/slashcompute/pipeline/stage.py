@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import struct
@@ -68,6 +69,33 @@ class RingEntry:
 HeldEntry = dict[str, tuple[np.ndarray, str]]
 
 
+@dataclass(frozen=True)
+class KeepLimits:
+    """The most a stage keeps of the steps that have left its ring before the coordinator
+    acknowledged their reports (see ``StageCompute.has_room``). No limit by default, as outside
+    an agent; an agent takes them from its settings (``EngineConfig.verify_keep_*``)."""
+
+    disk_bytes: float = math.inf      # their bundles on disk
+    memory_bytes: float = math.inf    # those the disk would not take, held in memory
+    free_disk_bytes: float = 0        # left free on that disk, for the stage's checkpoints
+
+
+def _nbytes(held: HeldEntry) -> int:
+    """The bytes of a held step's tensors (its bundle file adds a header of a few hundred)."""
+    return sum(a.nbytes for a, _ in held.values())
+
+
+def _free_bytes(folder: Path) -> float:
+    """Free bytes on the disk ``folder`` is on (it may not exist yet); unknown counts as
+    plenty: a write that fails is still held in memory, which has its own limit."""
+    for p in (folder, *folder.parents):
+        try:
+            return shutil.disk_usage(p).free
+        except OSError:
+            continue
+    return math.inf
+
+
 def _to_host(a: mx.array) -> tuple[np.ndarray, str]:
     # A copy, not a view: a view would keep the Metal buffer alive. bfloat16 goes
     # through its uint16 bytes, so the bundle stays byte-identical to the digest.
@@ -102,7 +130,8 @@ def _write_bundle(path: Path, held: HeldEntry, step: int) -> None:
 
 class StageCompute:
     def __init__(self, shard: ShardModule, learning_rate: float, ring_size: int = 8,
-                 keep_path: Optional[Callable[[int], Path]] = None) -> None:
+                 keep_path: Optional[Callable[[int], Path]] = None,
+                 keep_limits: Optional[KeepLimits] = None) -> None:
         self.shard = shard
         self.optimizer = optim.Adam(learning_rate=learning_rate)
         self.optimizer.init(shard.trainable_parameters())
@@ -112,14 +141,20 @@ class StageCompute:
         # Where a step's bundle waits (by step) when it leaves the ring before the coordinator
         # has had its report. None: such steps are dropped, as a stage outside an agent does.
         self.keep_path = keep_path
+        self.keep_limits = keep_limits or KeepLimits()
         self.settled = 0                # the coordinator has had every report up to this step
         self._kept: OrderedDict[int, Path] = OrderedDict()
+        self._kept_nbytes: dict[int, int] = {}   # the bytes of each step in _kept
         # Steps that were to be kept on disk, but the disk would not take them: held here.
         self._unwritten: OrderedDict[int, HeldEntry] = OrderedDict()
         self._asked: set[int] = set()   # steps a bundle was asked for: their files stay
+        self._newest = (0, 0)           # the last step remembered, and its bytes
         # The steps held (ring, _kept, _unwritten, _asked, settled) are also used from a
         # sandboxed worker's stdin thread (save_bundle, settle, keep_unsettled).
         self._lock = threading.Lock()
+        # Called after settle, from whichever thread settled: a stage waiting for room (see
+        # has_room) looks again. Set by the StageRunner that runs this stage.
+        self.on_settle: Optional[Callable[[], None]] = None
 
     @property
     def is_first(self) -> bool:
@@ -204,13 +239,15 @@ class StageCompute:
         coordinator has had its report (``settle``) goes to disk instead of being dropped:
         the coordinator picks the steps it samples when their reports arrive, and reports
         wait while the agent is reconnecting. A step dropped in that time was one an honest
-        node could not hand over, so none is, however many there are: what bounds them is how
-        long reports can go unacknowledged, and the agent stops its stage once the coordinator
-        would no longer pick its session up again. A step the disk will not take (full, or
-        failing) is held in memory instead."""
+        node could not hand over, so none is. What bounds them is ``keep_limits``: the
+        StageRunner holds its next step back while ``has_room`` says it would keep more, until
+        acknowledgements free room; and the agent stops its stage once the coordinator would no
+        longer pick its session up again. A step the disk will not take (full, or failing) is
+        held in memory instead."""
         held = {k: _to_host(v) for k, v in entry.bundle().items()}
         with self._lock:
             self.ring[step] = held
+            self._newest = (step, _nbytes(held))
             while len(self.ring) > self.ring_size:
                 self._push_out(*self.ring.popitem(last=False))
 
@@ -228,11 +265,51 @@ class StageCompute:
             return
         self._unwritten.pop(step, None)
         self._kept[step] = path
+        self._kept_nbytes[step] = _nbytes(held)
 
     def _drop_kept(self, step: int) -> None:
         path = self._kept.pop(step)
+        self._kept_nbytes.pop(step, None)
         if step not in self._asked:
             path.unlink(missing_ok=True)
+
+    def kept_bytes(self) -> tuple[int, int]:
+        """The bytes kept of the steps that left the ring unsettled: (on disk, in memory)."""
+        with self._lock:
+            return self._kept_size()
+
+    def _kept_size(self) -> tuple[int, int]:
+        return (sum(self._kept_nbytes.values()),
+                sum(_nbytes(held) for held in self._unwritten.values()))
+
+    def has_room(self) -> bool:
+        """Whether the next step can be computed without keeping more than ``keep_limits``.
+        Its ``remember`` pushes the oldest step out of the ring, and that step is kept if the
+        coordinator has not acknowledged its report yet: on disk, or in memory if the write
+        fails. So it needs room in both, and the disk must keep ``free_disk_bytes`` free after
+        it. Nothing kept is ever let go to make room: only ``settle`` frees it. A step already
+        acknowledged needs none, so a stage whose acknowledgements keep up never waits."""
+        with self._lock:
+            if self.keep_path is None:
+                return True
+            if self.ring_size > 0:
+                if len(self.ring) < self.ring_size:
+                    return True
+                step, held = next(iter(self.ring.items()))
+                if step <= self.settled:
+                    return True
+                need = _nbytes(held)
+            else:
+                # No ring: the next step goes out itself, before its report can be acknowledged,
+                # so only what is kept already can be waited for (a step past the limits at most).
+                if not self._kept and not self._unwritten:
+                    return True
+                step, need = self._newest[0] + 1, self._newest[1]
+            disk, memory = self._kept_size()
+            limits = self.keep_limits
+            if disk + need > limits.disk_bytes or memory + need > limits.memory_bytes:
+                return False
+            return _free_bytes(self.keep_path(step).parent) - need >= limits.free_disk_bytes
 
     def keep_unsettled(self) -> None:
         """The stage is about to be stopped: put the steps in the ring whose reports the
@@ -252,6 +329,8 @@ class StageCompute:
                 self._drop_kept(old)
             for old in [k for k in self._unwritten if k <= self.settled]:
                 del self._unwritten[old]
+        if self.on_settle is not None:
+            self.on_settle()
 
     def release_ring(self) -> None:
         """The stage is over. Steps the coordinator has not had the report of may still be
