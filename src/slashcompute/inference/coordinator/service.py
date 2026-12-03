@@ -34,7 +34,7 @@ from slashcompute.inference.accounting import ACCOUNT_PREFIX, Accounting, Accoun
 from slashcompute.inference.config import GIB, InferenceSettings
 from slashcompute.inference.coordinator import nodes, registry, status
 from slashcompute.inference.coordinator.bus import CommandBus, CommandFailed, JobStreams
-from slashcompute.inference.coordinator.db import connect, tx
+from slashcompute.inference.coordinator.db import connect, pool_id, tx
 from slashcompute.inference.coordinator.layers import build_layout
 from slashcompute.inference.coordinator.pipelines import PipelineManager, prompt_token_bound, serve
 from slashcompute.inference.coordinator.planner import NoPlan, build_matches
@@ -139,6 +139,7 @@ class InferenceService:
         self.s = settings
         self.accounting = accounting or NullAccounting()
         self.conn = connect(settings.DB_PATH)
+        self.pool_id = pool_id(self.conn)
         self.bus, self.streams = CommandBus(), JobStreams()
         self.mgr = PipelineManager(self.conn, settings, self.bus, self.streams, self.accounting)
         self.relay = Relay(self.bus, self.mgr, self.node_by_token)
@@ -449,14 +450,43 @@ class InferenceService:
             raise HTTPException(404, f"no model {name!r} in this pool")
         return row
 
-    async def unload(self, name: str) -> dict:
+    def check_seen(self, name: str, seen) -> None:
+        """A change asked for in the LLMs tab names the list it was asked on (``seen``): this pool, and the
+        model's revision (the hash of the copy the pool knows) and status. It is refused when any of those
+        is no longer so: the app moved to another pool (which may have a model of that name), another model
+        was uploaded under the name, or someone else removed, stopped or served it meanwhile, so that a
+        first Remove would act as Remove again, say. Checked here, where files are deleted, before anything
+        is changed. A request that names no list (an older app, a script) is taken as before."""
+        if seen is None:
+            return
+        if not isinstance(seen, dict):
+            raise HTTPException(400, "seen must be an object")
+        if seen.get("pool") != self.pool_id:
+            raise HTTPException(409, "Nothing was changed: that list of models is from another pool, and /compute "
+                                     "now points at a different one. Look at the list again.")
+        row = registry.model_row(self.conn, name)
+        upload = self.conn.execute("SELECT * FROM model_files WHERE name=?", (name,)).fetchone()
+        if row is None and upload is None:
+            return   # nothing of that name here: the change itself says so
+        if seen.get("sha256") != status.revision(row, upload):
+            raise HTTPException(409, f"Nothing was changed: {name} on this pool is not the copy the list showed "
+                                     "(another one was uploaded since). Look at the list again.")
+        now = row["status"] if row is not None else "pending"
+        if seen.get("status") != now:
+            word = {"ready": "served", "disabled": "stopped"}.get(now, now)
+            raise HTTPException(409, f"Nothing was changed: {name} changed since the list was shown "
+                                     f"(it is {word} now). Look at the list again.")
+
+    async def unload(self, name: str, seen=None) -> dict:
         """Stop the model's pipelines everywhere (the reply in progress finishes). The next chat loads it again."""
+        self.check_seen(name, seen)
         self.known_or_404(name)
         return {"ok": True, "pipelines": await self.mgr.unload(name, "unloaded from the app")}
 
-    async def set_serving(self, name: str, on: bool) -> dict:
+    async def set_serving(self, name: str, on: bool, seen=None) -> dict:
         """The pool-wide Serve switch. Off unloads the model and keeps it from loading until switched on;
         the files stay on disk and the setting survives restarts and node reports."""
+        self.check_seen(name, seen)
         row = self.known_or_404(name)
         status = row["status"]
         if on:
@@ -484,7 +514,7 @@ class InferenceService:
         log.info("model %s: stopped serving (%d pipeline(s) stopped)", name, n)
         return {"ok": True, "serving": False, "pipelines": n}
 
-    async def remove_model(self, name: str, trash: bool) -> dict:
+    async def remove_model(self, name: str, trash: bool, seen=None) -> dict:
         """Drop a model from the pool: unload it, delete the uploaded copy and ask every online Mac that
         has it to delete the copy this pool sent there (and, with ``trash``, move any other copy to its Trash).
         The row stays as a tombstone so node reports don't bring the model back.
@@ -492,9 +522,13 @@ class InferenceService:
         An offline Mac keeps its copy and the row waits for it. Remove again stops waiting (its report is
         forgotten), and so does an old row of a Mac that is back under a new node id: when it is back for real
         it reports its files again and is listed again. The uploaded copy's model_files row stays until its
-        file is deleted, so a failed delete stays listed and Remove again retries it."""
+        file is deleted, so a failed delete stays listed and Remove again retries it.
+
+        ``seen``: the list the Remove was confirmed on (see check_seen); nothing is changed unless it is
+        this pool's and still shows the model as it is."""
         if not registry.plain_gguf(name):
             raise HTTPException(400, "model must be a .gguf file name")
+        self.check_seen(name, seen)
         row = registry.model_row(self.conn, name)
         again = row is not None and row["status"] == "removed"
         uploaded = self.conn.execute("SELECT 1 FROM model_files WHERE name=?", (name,)).fetchone() is not None
@@ -603,7 +637,7 @@ def make_router(svc: InferenceService) -> APIRouter:
 
     @r.get("/status")
     async def status_view():
-        return status.snapshot(conn, s, svc.removals, svc.upload_errors)
+        return status.snapshot(conn, s, svc.removals, svc.upload_errors, svc.pool_id)
 
     # ------------------------------------------------------------ nodes
 
@@ -781,10 +815,12 @@ def make_router(svc: InferenceService) -> APIRouter:
         return FileResponse(root / name, media_type="application/octet-stream")
 
     # The model travels in the JSON body: the shell's proxy rebuilds decoded paths, and names may have spaces.
+    # So does the list the change was asked on ("seen", see InferenceService.check_seen).
     @r.post("/models/unload")
     async def unload_model(request: Request):
         svc.check_admin(request)
-        return await svc.unload(_model_field(await _json_body(request)))
+        body = await _json_body(request)
+        return await svc.unload(_model_field(body), body.get("seen"))
 
     @r.post("/models/serving")
     async def model_serving(request: Request):
@@ -793,12 +829,19 @@ def make_router(svc: InferenceService) -> APIRouter:
         name = _model_field(body)
         if body.get("on") is None:   # body_bool would read a missing value as False: Stop serving by accident
             raise HTTPException(400, "on must be true or false.")
-        return await svc.set_serving(name, body_bool(body, "on"))
+        return await svc.set_serving(name, body_bool(body, "on"), body.get("seen"))
 
     @r.post("/models/remove")
     async def remove_model(request: Request):
         svc.check_admin(request)
-        return await svc.remove_model(_model_field(await _json_body(request)), trash=True)
+        body = await _json_body(request)
+        name = _model_field(body)
+        if body.get("seen") is None:
+            return await svc.remove_model(name, trash=True)   # an older app: as before
+        # Confirmed on a list: the question said whether other copies go to the Trash, so say which.
+        if body.get("trash") is None:
+            raise HTTPException(400, "trash must be true or false.")
+        return await svc.remove_model(name, trash=body_bool(body, "trash"), seen=body["seen"])
 
     @r.delete("/models/{name}")
     async def delete_model(name: str, request: Request):

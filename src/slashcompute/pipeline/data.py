@@ -59,7 +59,10 @@ def check_dataset(path: str | Path) -> int:
     return rows
 
 
-def load_examples(path: str | Path, model_path: Optional[str | Path], max_seq_len: int) -> list[Example]:
+def load_examples(path: str | Path, model_path: Optional[str | Path], max_seq_len: int,
+                  tokenizer_path: Optional[str | Path] = None) -> list[Example]:
+    """``tokenizer_path``: where to read the tokenizer from if a row needs one (a local folder
+    or a Hub id, of which only the tokenizer files are fetched); by default the model's files."""
     tokenizer = None
     vocab_size = None
     examples = []
@@ -84,7 +87,8 @@ def load_examples(path: str | Path, model_path: Optional[str | Path], max_seq_le
 
                 from slashcompute.pipeline.model_profile import resolve_model_path
 
-                tokenizer = load_tokenizer(resolve_model_path(str(model_path)))
+                tokenizer = load_tokenizer(str(tokenizer_path) if tokenizer_path is not None
+                                           else resolve_model_path(str(model_path)))
             toks, start = _tokenize(tokenizer, row)
         toks = toks[: max_seq_len + 1]
         # drop rows whose completion was truncated away, else prompt tokens get trained on
@@ -110,9 +114,30 @@ def _tokenize(tokenizer, row: dict) -> tuple[list[int], int]:
     raise ValueError(f"unrecognised dataset row keys: {sorted(row)}")
 
 
-def make_batch(examples: list[Example], step: int, batch_size: int, seed: int) -> Batch:
+def batch_rows(n: int, step: int, batch_size: int, seed: int) -> np.ndarray:
+    """Which of ``n`` examples the batch of ``step`` is made of. The coordinator draws them the
+    same way to bill a step by its rows, so this is the one place that decides it."""
     rng = np.random.default_rng([seed, step])
-    idx = rng.choice(len(examples), size=batch_size, replace=len(examples) < batch_size)
+    return rng.choice(n, size=batch_size, replace=n < batch_size)
+
+
+def batch_seq_len(lengths: np.ndarray, step: int, batch_size: int, seed: int) -> int:
+    """The length make_batch pads the rows of ``step`` to, from how many tokens each example
+    has (``row_lengths``)."""
+    return int(lengths[batch_rows(len(lengths), step, batch_size, seed)].max()) - 1
+
+
+def row_lengths(path: str | Path, model: str, max_seq_len: int) -> np.ndarray:
+    """How many tokens each example of a dataset has, as the stages that train on it cut them.
+    Text rows need the model's tokenizer, not its weights, so only that is fetched."""
+    local = Path(model).expanduser()
+    examples = load_examples(path, model, max_seq_len,
+                             tokenizer_path=local if local.is_dir() else model)
+    return np.array([len(e.tokens) for e in examples], np.int64)
+
+
+def make_batch(examples: list[Example], step: int, batch_size: int, seed: int) -> Batch:
+    idx = batch_rows(len(examples), step, batch_size, seed)
     chosen = [examples[i] for i in idx]
     T = max(len(e.tokens) for e in chosen) - 1
     inputs = np.zeros((batch_size, T), np.int32)

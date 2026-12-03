@@ -1,6 +1,7 @@
 """Shell + launcher side of LLM inference: the LLMs view, streaming chat/upload passthrough, the inference node."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -294,6 +295,177 @@ def test_upload_streams_the_file_to_the_coordinator(tmp_path):
         r = c.post("/api/models/upload?name=Qwen2.5-7B.gguf", content=data, headers={"x-filename": "old.gguf"})
         assert r.status_code == 200
         assert httpx.URL(seen["url"]).params["name"] == "Qwen2.5-7B.gguf"
+
+
+class ToPool:
+    """The launcher's HTTP client, wired to one coordinator app whatever address the shell dials (the
+    TestClient takes no timeout)."""
+
+    def __init__(self, client) -> None:
+        self.client = client
+
+    def get(self, url, timeout=None, **kw):
+        return self.client.get(url, **kw)
+
+    def post(self, url, timeout=None, **kw):
+        return self.client.post(url, **kw)
+
+    def delete(self, url, timeout=None, **kw):
+        return self.client.delete(url, **kw)
+
+
+def test_a_remove_from_another_pools_list_is_refused_through_the_shell(tmp_path):
+    """The finding end to end: the shell now points at pool B, which has a model of the same name (the
+    same bytes, even) as pool A's list showed. A Remove confirmed on A's list goes through the shell's
+    proxy to B: B refuses it and the window gets the reason; B's model and uploaded copy stay. A Remove
+    confirmed on B's own list removes it."""
+    from slashcompute.inference.config import InferenceSettings
+    from slashcompute.inference.coordinator import db, registry
+    from slashcompute.inference.coordinator.layers import synthetic_layout
+    from slashcompute.inference.coordinator.service import create_inference_app
+
+    folder = tmp_path / "b-models"
+    pool_b = create_inference_app(InferenceSettings(DB_PATH=":memory:", MODELS_DIR=str(folder), BACKGROUND_TASKS=False))
+    data = b"GGUF the same bytes on both pools"
+    sha = hashlib.sha256(data).hexdigest()
+    with TestClient(pool_b) as b:
+        conn = pool_b.state.inference.conn
+        (folder / "q.gguf").write_bytes(data)
+        conn.execute("INSERT INTO model_files (name, size, sha256, uploaded_at) VALUES (?,?,?,?)",
+                     ("q.gguf", len(data), sha, time.time()))
+        layout = synthetic_layout("q.gguf", n_layers=4, total_bytes=4 << 20, head_bytes=1 << 20)
+        registry.store_layout(conn, "q.gguf", layout, "upload", size_bytes=len(data), sha256=sha)
+        launcher = Launcher(home=tmp_path / "home", python="/opt/venv/bin/python", popen=lambda *a, **k: None,
+                            http=ToPool(b), discover_fn=lambda timeout=5.0: None, lan_ip_fn=lambda: "192.168.1.20",
+                            port_free_fn=lambda host, port: True)
+        launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.9"))
+        from_a = {"pool": db.pool_id(db.connect(":memory:")), "sha256": sha, "status": "ready"}
+        with TestClient(create_shell(launcher), base_url=SHELL) as c:
+            r = c.post("/api/coord/inference/models/remove", json={"model": "q.gguf", "seen": from_a, "trash": True})
+            assert r.status_code == 409
+            assert r.json()["detail"].startswith("Nothing was changed: that list of models is from another pool")
+            assert (folder / "q.gguf").read_bytes() == data
+            listed = c.get("/api/coord/inference/status").json()
+            [q] = listed["models"]
+            assert (q["status"], q["sha256"], q["uploaded"]) == ("ready", sha, True)
+            here = {"pool": listed["pool_id"], "sha256": q["sha256"], "status": q["status"]}
+            r = c.post("/api/coord/inference/models/remove", json={"model": "q.gguf", "seen": here, "trash": True})
+            assert r.status_code == 200 and r.json()["uploaded"] is True
+            assert not (folder / "q.gguf").exists()
+
+
+class OlderPool:
+    """A coordinator from before pools said who they are: it ignores ``seen`` and does whatever it is
+    asked (a Remove deletes). Every request that reaches it is recorded."""
+
+    def __init__(self) -> None:
+        self.got = []
+
+    def answer(self, method: str, url: str, **kw):
+        self.got.append((method, url.split("8765", 1)[-1], {k.lower() for k in (kw.get("headers") or {})}))
+        return httpx.Response(200, json=CURRENT if url.endswith("/health") else {"ok": True})
+
+    def get(self, url, **kw):
+        return self.answer("GET", url, **kw)
+
+    def post(self, url, **kw):
+        return self.answer("POST", url, **kw)
+
+    def delete(self, url, **kw):
+        return self.answer("DELETE", url, **kw)
+
+
+def test_a_change_pressed_on_another_pools_list_never_leaves_the_shell(tmp_path):
+    """The page's status is up to a poll old: the shell may already point at another pool, and an older
+    one ignores what a change names and deletes by name. A change that says which pool its list came from
+    (X-Compute-List-From, the address the page was given) goes there or nowhere: the shell refuses it with
+    the pool's own words and the pool hears nothing. The address the shell points at now passes, and so
+    does a request that names no list (a script). An empty address matches nothing. Uploads too."""
+    older = OlderPool()
+    uploads = []
+
+    def stream(request):
+        uploads.append(str(request.url))
+        return httpx.Response(200, json={"name": "q.gguf", "size": 4})
+
+    launcher = Launcher(home=tmp_path, python="/opt/venv/bin/python", popen=lambda *a, **k: None, http=older,
+                        discover_fn=lambda timeout=5.0: None, lan_ip_fn=lambda: "192.168.1.20",
+                        port_free_fn=lambda host, port: True)
+    launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.9"))
+    shell = create_shell(launcher, stream_client=httpx.AsyncClient(transport=httpx.MockTransport(stream)))
+    changes = [("/models/remove", {"model": "q.gguf", "seen": {"pool": "pool-a"}, "trash": True}),
+               ("/models/serving", {"model": "q.gguf", "on": False, "seen": {"pool": "pool-a"}}),
+               ("/models/unload", {"model": "q.gguf", "seen": {"pool": "pool-a"}})]
+    other = ("Nothing was changed: that list of models is from another pool, and /compute now points at a "
+             "different one. Look at the list again.")
+    with TestClient(shell, base_url=SHELL) as c:
+        def send(path, body, listed):
+            headers = {} if listed is None else {"X-Compute-List-From": listed}
+            return c.post(f"/api/coord/inference{path}", json=body, headers=headers)
+
+        for listed in ("http://10.0.0.8:8765", "", "10.0.0.9"):
+            for path, body in changes:
+                r = send(path, body, listed)
+                assert (r.status_code, r.json()) == (409, {"detail": other}), (listed, path)
+        up = c.post("/api/models/upload?name=q.gguf", content=b"GGUF",
+                    headers={"X-Compute-List-From": "http://10.0.0.8:8765"})
+        assert up.status_code == 409 and up.json()["detail"].startswith("Nothing was uploaded")
+        assert older.got == [] and uploads == []                      # nothing reached a pool
+
+        for listed in ("http://10.0.0.9:8765", None):                  # the pool it points at; a script
+            for path, body in changes:
+                assert send(path, body, listed).status_code == 200
+        assert [(m, p) for m, p, _ in older.got] == [("POST", f"/inference{p}") for p, _ in changes] * 2
+        assert not any("x-compute-list-from" in h for _, _, h in older.got)   # not sent on
+        up = c.post("/api/models/upload?name=q.gguf", content=b"GGUF",
+                    headers={"X-Compute-List-From": "http://10.0.0.9:8765"})
+        assert up.status_code == 200 and len(uploads) == 1
+
+    # Hosting: the page was given this Mac's LAN address, while the shell dials loopback.
+    launcher.save_settings(LauncherSettings(mode="host"))
+    older.got.clear()
+    with TestClient(create_shell(launcher), base_url=SHELL) as c:
+        r = c.post("/api/coord/inference/models/unload", json={"model": "q.gguf"},
+                   headers={"X-Compute-List-From": "http://192.168.1.20:8765"})
+        assert r.status_code == 200 and older.got[0][:2] == ("POST", "/inference/models/unload")
+        r = c.post("/api/coord/inference/models/unload", json={"model": "q.gguf"},
+                   headers={"X-Compute-List-From": "http://10.0.0.9:8765"})
+        assert r.status_code == 409 and len(older.got) == 1
+
+
+def test_every_answer_the_shell_relays_says_which_pool_it_read_it_from(tmp_path):
+    """The window labels a list with the pool it came from. Its own status can be a poll old, so the label
+    comes from the shell: each relayed answer names the address it was read from (X-Compute-Read-From),
+    as the window knows that pool (this Mac's LAN address when hosting, never the loopback the shell
+    dials), from the settings that request was sent with. A refusal read nothing and names nothing; an
+    address a header can't carry is left out rather than failing the answer."""
+    class Dialled(OlderPool):
+        def answer(self, method, url, **kw):
+            self.dialled = url
+            return super().answer(method, url, **kw)
+
+    pool = Dialled()
+    launcher = Launcher(home=tmp_path, python="/opt/venv/bin/python", popen=lambda *a, **k: None, http=pool,
+                        discover_fn=lambda timeout=5.0: None, lan_ip_fn=lambda: "192.168.1.20",
+                        port_free_fn=lambda host, port: True)
+    read_from = "x-compute-read-from"
+    with TestClient(create_shell(launcher), base_url=SHELL) as c:
+        def read(path="/api/coord/inference/status"):
+            r = c.get(path)
+            return r.status_code, r.headers.get(read_from), pool.dialled
+
+        launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.9"))
+        assert read() == (200, "http://10.0.0.9:8765", "http://10.0.0.9:8765/inference/status")
+        assert read("/api/coord/v1/models")[1] == "http://10.0.0.9:8765"
+        launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.8"))     # moved between two reads
+        assert read() == (200, "http://10.0.0.8:8765", "http://10.0.0.8:8765/inference/status")
+        launcher.save_settings(LauncherSettings(mode="host"))
+        assert read() == (200, "http://192.168.1.20:8765", "http://127.0.0.1:8765/inference/status")
+        r = c.post("/api/coord/inference/models/unload", json={"model": "q.gguf"},
+                   headers={"X-Compute-List-From": "http://10.0.0.8:8765"})
+        assert r.status_code == 409 and read_from not in r.headers
+        launcher.save_settings(LauncherSettings(mode="join", url="池.local"))
+        assert read()[:2] == (200, None)
 
 
 def test_upload_too_big_for_any_pool_is_refused_with_a_reason(tmp_path):

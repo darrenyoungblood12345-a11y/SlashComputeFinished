@@ -37,6 +37,11 @@ class Outbox:
         while self._pending and next(iter(self._pending)) <= upto:
             self._pending.popitem(last=False)
 
+    def drop(self, seq: int) -> None:
+        """Take back message ``seq``: it is not replayed. One the peer has already handled
+        stays handled, and the gap it leaves is fine (the peer takes any higher number)."""
+        self._pending.pop(seq, None)
+
     def pending(self) -> list[Msg]:
         return list(self._pending.values())
 

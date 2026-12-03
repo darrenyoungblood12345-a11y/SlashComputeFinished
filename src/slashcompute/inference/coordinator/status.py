@@ -34,6 +34,12 @@ def _mac(row) -> tuple:
     return row["name"], row["chip"], row["total_mem_bytes"]
 
 
+def revision(row, upload) -> Optional[str]:
+    """Which copy of a model the pool knows by its name: the hash of the one uploaded (None for a model only
+    Macs reported, by name). Another model uploaded under the same name changes it."""
+    return (row["sha256"] if row is not None else None) or (upload["sha256"] if upload is not None else None)
+
+
 def _load(states: set[str]) -> Optional[str]:
     """A model's pipelines in one word: loaded (one serves), loading, unloading (only draining ones left)."""
     if "active" in states:
@@ -44,9 +50,11 @@ def _load(states: set[str]) -> Optional[str]:
 
 
 def snapshot(conn, s: InferenceSettings, removals: Optional[dict] = None,
-             upload_errors: Optional[dict] = None) -> dict:
+             upload_errors: Optional[dict] = None, pool_id: Optional[str] = None) -> dict:
     """``removals``: the service's per-Mac removal state (model -> node id -> {removing, error, kept,
-    kept_folder}); ``upload_errors``: removed model -> why its uploaded copy could not be deleted."""
+    kept_folder}); ``upload_errors``: removed model -> why its uploaded copy could not be deleted;
+    ``pool_id``: this pool's identity, which the LLMs tab names back with a change (with a model's
+    ``status`` and ``sha256``, see InferenceService.check_seen)."""
     now = time.time()
     removals, upload_errors = removals or {}, upload_errors or {}
     node_rows = conn.execute("SELECT * FROM nodes ORDER BY created_at").fetchall()
@@ -124,7 +132,7 @@ def snapshot(conn, s: InferenceSettings, removals: Optional[dict] = None,
             "id": mid, "status": row["status"] if row else "pending",
             "status_reason": row["status_reason"] if row else None,
             "size_gb": round(((row["size_bytes"] if row else None) or (up["size"] if up else 0)) / 1e9, 2),
-            "arch": row["arch"] if row else None, "uploaded": up is not None,
+            "arch": row["arch"] if row else None, "uploaded": up is not None, "sha256": revision(row, up),
             "heads": heads, "downloading": downloading, "servable": bool(row and row["status"] == "ready" and heads),
             "min_memory_gb": _min_memory_gb(row, s),
             "load": load, "held_by": held_by, "restorable": bool(row and row["layout_json"]),
@@ -133,7 +141,7 @@ def snapshot(conn, s: InferenceSettings, removals: Optional[dict] = None,
         })
 
     return {
-        "now": now, "transport": s.TRANSPORT, "pinned_build": s.PINNED_LLAMA_BUILD,
+        "now": now, "pool_id": pool_id, "transport": s.TRANSPORT, "pinned_build": s.PINNED_LLAMA_BUILD,
         "uploads_enabled": bool(s.MODELS_DIR), "model_controls": True,
         "pipelines": pipelines, "nodes": node_list,
         "latency": {"nodes": [names[i] for i in ids], "matrix": matrix},

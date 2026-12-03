@@ -13,7 +13,7 @@ import pytest
 
 from inf_gguf_fixtures import tiny_gguf
 from inf_harness import FakeNode, chat, fast_settings, heads_of, start_harness, upload, wait_for
-from slashcompute.inference.coordinator import nodes
+from slashcompute.inference.coordinator import db, nodes
 from slashcompute.inference.coordinator.layers import synthetic_layout
 from slashcompute.inference.coordinator.pipelines import serve
 from slashcompute.inference.coordinator.service import _removal_error
@@ -64,6 +64,13 @@ async def status(h) -> dict:
 
 async def model(h, name: str):
     return next((m for m in (await status(h))["models"] if m["id"] == name), None)
+
+
+async def seen(h, name: str) -> dict:
+    """What the LLMs tab names back with a change to a model: the pool, and the model as its list showed it."""
+    st = await status(h)
+    m = next(m for m in st["models"] if m["id"] == name)
+    return {"pool": st["pool_id"], "sha256": m["sha256"], "status": m["status"]}
 
 
 async def listed(h) -> list[str]:
@@ -816,6 +823,113 @@ async def test_heartbeats_go_on_while_a_slow_folder_scan_runs(cluster, monkeypat
     finally:
         release.set()
     await wait_for(lambda: "other.gguf" in reported_files(h, "mac"))
+
+
+# ------------------------------------------------------------ bound to what the list showed
+
+
+def test_a_pool_keeps_its_identity_across_restarts_and_another_pool_has_its_own(tmp_path):
+    first = db.connect(str(tmp_path / "a.sqlite3"))
+    a = db.pool_id(first)
+    first.close()
+    assert a and db.pool_id(db.connect(str(tmp_path / "a.sqlite3"))) == a   # restarted on its database
+    assert db.pool_id(db.connect(str(tmp_path / "b.sqlite3"))) != a         # another pool on the LAN
+
+
+async def test_a_remove_confirmed_on_another_pools_list_deletes_nothing_here(cluster, tmp_path, trash):
+    """The app listed pool A's models, then moved to pool B, which has a model of the same name (the same
+    bytes, even). A Remove confirmed on A's list reaches B: B refuses it and says why; its model, its
+    uploaded copy and its Mac's copy all stay."""
+    b = cluster
+    a = await start_harness(fast_settings(MODELS_DIR=str(tmp_path / "a-models")), tmp=str(tmp_path / "a-nodes"))
+    try:
+        assert (await upload(a, TINY, tiny_gguf())).status_code == 200
+        shown = await seen(a, TINY)                                            # the list the operator confirmed on
+    finally:
+        await a.stop()
+    await b.add_node(FakeNode("mac", 16, may_be_head=True), 0, gguf_files=[], trash_removed=True)
+    assert (await upload(b, TINY, tiny_gguf())).status_code == 200
+    await wait_for(lambda: heads_of(b, TINY) == ["mac"])
+    here = await seen(b, TINY)
+    assert here["sha256"] == shown["sha256"] and here["pool"] != shown["pool"]   # only the pool tells them apart
+    r = await post(b, "/models/remove", {"model": TINY, "seen": shown, "trash": True})
+    assert r.status_code == 409 and "another pool" in r.json()["detail"] and "Nothing was changed" in r.json()["detail"]
+    assert model_status(b, TINY) == "ready" and (Path(b.settings.MODELS_DIR) / TINY).exists()
+    assert (node_dir(b, "mac", "downloads") / TINY).exists() and not b.svc.removals and not any(trash.iterdir())
+    assert heads_of(b, TINY) == ["mac"]
+
+
+async def test_a_remove_confirmed_before_the_model_was_uploaded_again_is_refused(cluster):
+    """Another model uploaded under the same file name is another revision: a Remove confirmed on the list
+    from before it deletes nothing. Looked at again, Remove works."""
+    h = cluster
+    assert (await upload(h, TINY, tiny_gguf())).status_code == 200
+    shown = await seen(h, TINY)
+    newer = tiny_gguf(n_layers=3)
+    assert (await upload(h, TINY, newer)).status_code == 200
+    r = await post(h, "/models/remove", {"model": TINY, "seen": shown, "trash": True})
+    assert r.status_code == 409 and "uploaded since" in r.json()["detail"]
+    up = Path(h.settings.MODELS_DIR) / TINY
+    assert up.read_bytes() == newer and model_status(h, TINY) == "ready"
+    r = await post(h, "/models/remove", {"model": TINY, "seen": await seen(h, TINY), "trash": True})
+    assert r.status_code == 200 and r.json()["uploaded"] is True
+    assert not up.exists() and model_status(h, TINY) == "removed"
+
+
+async def test_a_remove_confirmed_before_someone_else_removed_it_is_not_taken_as_remove_again(cluster):
+    """A first Remove leaves an offline Mac's copy waited for; Remove again stops waiting. A first Remove
+    confirmed on a list from before someone else removed the model would stop waiting unasked: it is
+    refused. So is a Remove again confirmed before the model was added back."""
+    h = cluster
+    away = await holding(h, "away", 0)
+    await asleep(h, away)
+    shown = await seen(h, TINY)
+    assert shown["status"] == "ready"
+    assert (await post(h, "/models/remove", {"model": TINY})).json()["offline"] == ["away"]   # someone else's
+    r = await post(h, "/models/remove", {"model": TINY, "seen": shown, "trash": True})
+    assert r.status_code == 409 and "removed now" in r.json()["detail"]
+    assert TINY in reported_files(h, "away")                                  # still waited for
+    again = await seen(h, TINY)
+    assert (await post(h, "/models/serving", {"model": TINY, "on": True})).json()["serving"] is True   # added back
+    r = await post(h, "/models/remove", {"model": TINY, "seen": again, "trash": True})
+    assert r.status_code == 409 and "served now" in r.json()["detail"]
+    assert model_status(h, TINY) == "ready" and TINY in reported_files(h, "away")
+
+
+async def test_a_remove_moves_a_macs_own_copy_to_the_trash_only_when_its_confirmation_said_so(cluster, trash):
+    """The question says whether other copies go to the Trash (a LAN pool) or stay (a public pool): the
+    pool does what it said, and a request that names the list must name which."""
+    h = cluster
+    await holding(h, "mac", 0, trash_removed=True)
+    r = await post(h, "/models/remove", {"model": TINY, "seen": await seen(h, TINY)})
+    assert r.status_code == 400 and model_status(h, TINY) == "ready"
+    r = await post(h, "/models/remove", {"model": TINY, "seen": await seen(h, TINY), "trash": False})
+    assert r.status_code == 200
+    await wait_for(lambda: not h.svc.removing(TINY))
+    assert (node_dir(h, "mac") / TINY).exists() and not any(trash.iterdir())
+    assert (await model(h, TINY))["held_by"][0]["kept"] is True
+    r = await post(h, "/models/remove", {"model": TINY, "seen": await seen(h, TINY), "trash": True})   # Remove again
+    assert r.status_code == 200
+    await wait_for(lambda: not h.svc.removing(TINY))
+    assert [p.name for p in trash.iterdir()] == [TINY] and await model(h, TINY) is None
+
+
+async def test_unload_and_the_serve_switch_from_another_pools_list_change_nothing(two_node):
+    h = two_node
+    assert (await chat(h, QWEN)).status_code == 200
+    other = {**(await seen(h, QWEN)), "pool": "another-pool"}
+    for path, body in (("/models/unload", {}), ("/models/serving", {"on": False})):
+        r = await post(h, path, {"model": QWEN, "seen": other, **body})
+        assert r.status_code == 409 and "another pool" in r.json()["detail"]
+    assert model_status(h, QWEN) == "ready" and (await model(h, QWEN))["load"] == "loaded"
+    for bad in ("x", ["pool"]):
+        assert (await post(h, "/models/unload", {"model": QWEN, "seen": bad})).status_code == 400
+    r = await post(h, "/models/serving", {"model": QWEN, "on": False, "seen": await seen(h, QWEN)})
+    assert r.status_code == 200 and r.json()["serving"] is False
+    r = await post(h, "/models/serving", {"model": QWEN, "on": True, "seen": {**other, "pool": (await status(h))["pool_id"]}})
+    assert r.status_code == 409 and "stopped now" in r.json()["detail"]   # the list showed it served
+    # an older app names nothing: taken as before
+    assert (await post(h, "/models/serving", {"model": QWEN, "on": True})).json()["serving"] is True
 
 
 def test_how_a_failed_removal_reads():

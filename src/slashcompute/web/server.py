@@ -64,6 +64,14 @@ POOL_LIST_TIMEOUT = 1.5
 OVERVIEW_WAIT_S = 2.0
 MAX_UPLOAD_BYTES = 64 << 30     # no Mac pool loads a bigger GGUF; refuse before relaying it
 DRAIN_LIMIT = 4 << 20           # how much of a refused upload to take so the browser gets the answer
+# The pool a change from the LLMs tab was pressed on: the coordinator_url the window had for its list.
+LIST_FROM = "x-compute-list-from"
+# The pool every relayed answer was read from, as the window knows it (READ_FROM is how its list gets LIST_FROM).
+READ_FROM = "x-compute-read-from"
+OTHER_POOL = ("Nothing was changed: that list of models is from another pool, and /compute now points at a "
+              "different one. Look at the list again.")
+OTHER_POOL_UPLOAD = ("Nothing was uploaded: /compute now points at a different pool than the one on screen. "
+                     "Look at the LLMs tab again.")
 
 
 def _route(path: str) -> str:
@@ -219,6 +227,15 @@ def _cookie_response(r) -> Response:
     resp = Response(content=r.content, status_code=r.status_code, media_type=media)
     for cookie in _set_cookies(getattr(r, "headers", None)):
         resp.headers.append("set-cookie", cookie)
+    return resp
+
+
+def _read_from(resp: Response, here: str) -> Response:
+    """Say which pool an answer was read from (READ_FROM). An address a header can't carry is left out:
+    the window then takes the answer as from no pool in particular, and builds no list from it."""
+    with contextlib.suppress(UnicodeEncodeError):
+        if here and here.encode("latin-1"):
+            resp.headers[READ_FROM] = here
     return resp
 
 
@@ -419,6 +436,24 @@ def create_shell(launcher: Optional[Launcher] = None,
         return StreamingResponse(body(), status_code=r.status_code, media_type=media,
                                  background=BackgroundTask(r.aclose))
 
+    async def pool_address(s: LauncherSettings) -> str:
+        """The pool these settings point at, as the window knows it (its coordinator_url: this Mac's LAN
+        address when hosting, never the loopback the shell dials). Take ``s`` from the one settings read a
+        request is sent with: what is checked and said about it is then where it went."""
+        return await asyncio.to_thread(launch.coordinator_url, s)
+
+    def refuse_another_pool(request: Request, here: str, message: str = OTHER_POOL) -> None:
+        """A change pressed on the LLMs tab names the pool its list came from (LIST_FROM): it goes there
+        (``here``) or nowhere. The window's status can be a poll old, and the pool these settings point at
+        now may run an older /compute that deletes by name whatever the change names, so the shell, always
+        the window's own version, checks. A request that names no list (a script) goes as before; an empty
+        address on either side matches nothing."""
+        listed = request.headers.get(LIST_FROM)
+        if listed is None:
+            return
+        if not listed or not here or listed != here:
+            raise HTTPException(409, message)
+
     async def inference_base(s: LauncherSettings) -> str:
         """Coordinator URL for LLM routes. An older coordinator 404s them with a bare "Not Found", so say
         why up front, before the request (or a multi-GB upload) is sent."""
@@ -528,6 +563,7 @@ def create_shell(launcher: Optional[Launcher] = None,
             if length is not None and length > MAX_UPLOAD_BYTES:
                 raise HTTPException(413, f"{name or 'That file'} is over {MAX_UPLOAD_BYTES >> 30} GiB: "
                                          "no pool of Macs can load it.")
+            refuse_another_pool(request, await pool_address(s), OTHER_POOL_UPLOAD)   # it replaces a model of that name
             base = await inference_base(s)
         except HTTPException:
             await _drain(request)
@@ -680,6 +716,8 @@ def create_shell(launcher: Optional[Launcher] = None,
         base = await proxy_url(s)
         if not base:
             raise HTTPException(503, NO_COORDINATOR)
+        here = await pool_address(s)   # where this request goes, as the window knows it: checked, then said
+        refuse_another_pool(request, here)
         route = _route(path)
         url = f"{base.rstrip('/')}/{path}"
         session = launch.session_for(s)
@@ -720,7 +758,7 @@ def create_shell(launcher: Optional[Launcher] = None,
             raise HTTPException(502, f"Coordinator unreachable at {base}: {e}") from e
         if request.method == "POST" and route in SIGN_IN_ROUTES and (token := _issued_token(r)):
             await asyncio.to_thread(remember_session, base, token)
-        return _cookie_response(r)
+        return _read_from(_cookie_response(r), here)
 
     if STATIC.is_dir():
         app.mount("/static", FreshStaticFiles(directory=STATIC), name="static")

@@ -835,7 +835,8 @@ const ctx = {
     ctx.calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
     const body = routes[path.split("?")[0]];
     const ok = body !== undefined;
-    return { ok, status: ok ? 200 : 404, statusText: "x",
+    const headers = routes.__headers__ || {};   // what the shell says with every answer it relays
+    return { ok, status: ok ? 200 : 404, statusText: "x", headers: { get: (name) => headers[name.toLowerCase()] ?? null },
       text: async () => JSON.stringify(ok ? body : { detail: "nope" }) };
   },
 };
@@ -1262,9 +1263,10 @@ LLM_POOL = """
   state.keys = {}; state.user = null; state.settings = { mode: "host" }; state.busy.clear();
   state.ov = { status: { coordinator_up: true } };
   globalThis.model = (status, more = {}) => ({ id: "q.gguf", status, status_reason: null, size_gb: 0.5, arch: "qwen3",
-    uploaded: false, heads: ["Studio"], downloading: {}, servable: status === "ready", min_memory_gb: 2, load: null,
-    held_by: [], restorable: true, ...more });
-  globalThis.net = (models, more = {}) => ({ model_controls: true, nodes: [], pipelines: [], models, ...more });
+    uploaded: false, sha256: "aaa", heads: ["Studio"], downloading: {}, servable: status === "ready", min_memory_gb: 2,
+    load: null, held_by: [], restorable: true, ...more });
+  globalThis.net = (models, more = {}) => ({ pool_id: "pool-a", model_controls: true, nodes: [], pipelines: [], models,
+    ...more });
   globalThis.air = { name: "Air", online: false, removing: false, error: null, kept: false, kept_folder: null };
 """
 
@@ -1294,8 +1296,8 @@ def test_llm_rows_offer_the_buttons_each_model_state_allows(tmp_path):
     included); a kept copy names its folder; no buttons for a non-admin on a public pool or under a
     coordinator without model controls."""
     rows = """(() => {
-      const row = (m, manage = true) => {
-        const v = llmRow(m, manage);
+      const row = (m, manage = true, removable = true) => {
+        const v = llmRow(m, manage, removable);
         return { tag: v.tag, tone: v.tone, acts: v.acts.map((a) => a.label + (a.on ? `:${a.on}` : "")), notes: v.notes.map((n) => n[0]) };
       };
       const kept = (folder) => row(model("removed", { restorable: false,
@@ -1319,19 +1321,23 @@ def test_llm_rows_offer_the_buttons_each_model_state_allows(tmp_path):
         deleted: row(model("removed", { restorable: false, uploaded: false, held_by: [air] })).notes,
         rejected: row(model("rejected", { servable: false, status_reason: "unknown arch" })),
         nobody: llmRow(model("ready", { load: "loaded" }), false).acts,
+        // a pool that does not say who it is (an older /compute) is never sent a Remove
+        unbound: [row(model("ready", { load: "loaded" }), true, false), row(model("removed", { held_by: [air] }), true, false)],
       };
     })()"""
     catalog = 'state.keys = {}; renderModels(); [canManageModels(), $("#l-catalog").innerHTML, $("#l-count").textContent]'
     lan = 'state.llm.net = net([model("ready", { load: "loaded" }), model("removed", { id: "old.gguf", held_by: [air] })]);'
     public = 'state.settings = { mode: "public" }; state.user = { id: "u1", admin: %s }; state.llm.net = net([model("ready")]);'
     older = 'state.llm.net = net([model("ready", { load: "loaded" })], { model_controls: undefined });'
+    unbound = 'state.llm.net = net([model("ready", { load: "loaded" })], { pool_id: undefined });'
     phases = [{"routes": {}},
               {"routes": {}, "run": LLM_POOL, "probe": rows},
               {"routes": {}, "run": LLM_POOL + lan, "probe": catalog},
               {"routes": {}, "run": LLM_POOL + public % "false", "probe": catalog},
               {"routes": {}, "run": LLM_POOL + public % "true", "probe": catalog},
-              {"routes": {}, "run": LLM_POOL + older, "probe": catalog}]
-    r, lan_html, stranger, admin, old = _dom_probes(tmp_path, phases)
+              {"routes": {}, "run": LLM_POOL + older, "probe": catalog},
+              {"routes": {}, "run": LLM_POOL + unbound, "probe": catalog}]
+    r, lan_html, stranger, admin, old, no_id = _dom_probes(tmp_path, phases)
 
     assert r["loaded"] == {"tag": "loaded", "tone": "is-active", "acts": ["Unload", "Stop serving:0", "Remove"], "notes": []}
     assert r["loading"]["tag"] == "loading" and r["loading"]["acts"] == ["Unload", "Stop serving:0", "Remove"]
@@ -1378,6 +1384,11 @@ def test_llm_rows_offer_the_buttons_each_model_state_allows(tmp_path):
     assert '<span class="tag' not in html   # an idle ready model has no tag
     manage, html, _ = old
     assert "data-act" not in html and "older /compute" in html
+    assert r["unbound"][0]["acts"] == ["Unload", "Stop serving:0"]
+    assert r["unbound"][1]["acts"] == ["Add back:1"] and r["unbound"][1]["notes"] == ["Air is offline and keeps its copy."]
+    manage, html, _ = no_id
+    assert 'data-act="llm-unload"' in html and 'data-act="llm-remove"' not in html
+    assert "update the hosting Mac to remove models here" in html
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
@@ -1448,8 +1459,10 @@ def test_llm_remove_asks_first_and_names_what_happens_on_each_mac(tmp_path):
     """The confirm names the Macs and says what Remove does there: copies this pool sent are deleted,
     any other copy goes to the Trash (LAN) or stays (public); a download under way is named too, and a
     Mac that came back under a new id is not also called offline. Cancel sends nothing, OK sends one
-    POST with the model in the body (never in the path). The toast says what was done, and is an error
-    giving the coordinator's reason when the pool's uploaded copy could not be deleted."""
+    POST with the model in the body (never in the path), naming what the question showed: the pool, the
+    copy, its status, and whether other copies go to the Trash. The toast says what was done, and is an
+    error giving the coordinator's reason when the pool's uploaded copy could not be deleted, or when the
+    pool refused a Remove whose list is out of date. A pool that does not say who it is gets no Remove."""
     held = ('state.llm.net = net([model("ready", { uploaded: true, held_by: '
             '[{ ...air, name: "Studio", online: true }, air] })]);')
     questions = """[removeQuestion(llmModel("q.gguf"), false), removeQuestion(model("ready", { id: "z.gguf" }), false),
@@ -1469,12 +1482,23 @@ def test_llm_remove_asks_first_and_names_what_happens_on_each_mac(tmp_path):
                "upload_error": None}
     routes = {"/api/coord/inference/models/remove": removed}
     stuck = {"/api/coord/inference/models/remove": {**removed, "upload_error": "Operation not permitted"}}
+    admin = 'state.settings = { mode: "public" }; state.user = { id: "u1", admin: true };'
+    unbound = 'state.llm.net.pool_id = undefined;'
+    refused = ('globalThis.fetch = async (path, opts = {}) => { calls.push({ path, method: opts.method || "GET",'
+               ' body: opts.body ? JSON.parse(opts.body) : null });'
+               ' return { ok: false, status: 409, statusText: "x", text: async () => JSON.stringify({ detail:'
+               ' "Nothing was changed: that list of models is from another pool." }) }; };')
     phases = [{"routes": {}},
               {"routes": {}, "run": LLM_POOL + held, "probe": questions},
               {"routes": routes, "run": LLM_POOL + held + remove % "false", "probe": sent},
               {"routes": routes, "run": LLM_POOL + held + remove % "true", "probe": sent},
-              {"routes": stuck, "run": LLM_POOL + held + remove % "true", "probe": sent}]
-    (lan, nobody, public, copying, moved, namesake), cancelled, confirmed, failed = _dom_probes(tmp_path, phases)
+              {"routes": stuck, "run": LLM_POOL + held + remove % "true", "probe": sent},
+              {"routes": routes, "run": LLM_POOL + held + admin + remove % "true", "probe": sent},
+              {"routes": routes, "run": LLM_POOL + held + unbound + remove % "true", "probe": sent},
+              {"routes": routes, "run": LLM_POOL + held + remove.replace("calls.length = 0; ", "calls.length = 0; " + refused)
+               % "true", "probe": sent}]
+    ((lan, nobody, public, copying, moved, namesake), cancelled, confirmed, failed, on_public, older,
+     out_of_date) = _dom_probes(tmp_path, phases)
     assert lan.startswith("Remove q.gguf from this pool?")
     assert "unloaded now" in lan and "a reply in progress finishes first" in lan
     assert "The pool's uploaded copy is deleted." in lan
@@ -1496,10 +1520,16 @@ def test_llm_remove_asks_first_and_names_what_happens_on_each_mac(tmp_path):
     assert "No Mac has a copy" not in copying
     assert "Macs still downloading it keep the copy they finish: Studio. Press Remove again once they are done." in copying
     assert cancelled == [[], 1, []]   # asked, nothing sent
-    post = ["POST", "/api/coord/inference/models/remove", {"model": "q.gguf"}]
+    shown = {"pool": "pool-a", "sha256": "aaa", "status": "ready"}
+    post = ["POST", "/api/coord/inference/models/remove", {"model": "q.gguf", "seen": shown, "trash": True}]
     assert confirmed == [[post], 1, [["Removed q.gguf. Deleting its copies on Studio. Offline, still holding it: Air.", "ok"]]]
     assert failed == [[post], 1, [["Removed q.gguf. The pool's uploaded copy could not be deleted: Operation not permitted. "
                                    "Deleting its copies on Studio. Offline, still holding it: Air.", "bad"]]]
+    assert on_public[0] == [["POST", "/api/coord/inference/models/remove", {"model": "q.gguf", "seen": shown, "trash": False}]]
+    assert older == [[], 0, [["This pool's coordinator runs an older /compute: update the hosting Mac to remove models here.",
+                              "bad"]]]   # not even asked
+    assert out_of_date[0] == [post] and out_of_date[2] == [
+        ["Nothing was changed: that list of models is from another pool.", "bad"]]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
@@ -1544,8 +1574,10 @@ def test_llm_why_offers_serve_for_a_stopped_model(tmp_path):
     assert shown["choices"] == ["q.gguf"]
     assert "q.gguf · 0.5 GB · stopped" in shown["picker"] and "gone.gguf" not in shown["picker"]
     assert "stopped for the whole pool" in shown["pipe"] and "Press Serve" in shown["pipe"]
-    assert posted == [[{"model": "q.gguf", "on": True}, "boolean"]]
-    assert stopped == [[{"model": "q.gguf", "on": False}, "boolean"]]
+    assert posted == [[{"model": "q.gguf", "on": True, "seen": {"pool": "pool-a", "sha256": "aaa", "status": "disabled"}},
+                       "boolean"]]
+    assert stopped == [[{"model": "q.gguf", "on": False, "seen": {"pool": "pool-a", "sha256": "aaa", "status": "ready"}},
+                        "boolean"]]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
@@ -1622,6 +1654,173 @@ def test_llm_pipeline_card_shows_the_serving_pipeline_and_keeps_unload_across_sp
     assert shown["steady"] is True
     assert "disabled" in shown["draining"] and "Unloading…" in shown["draining"] and "data-act" not in shown["draining"]
     assert 'data-pipeline="p-new"' in shown["older"]
+
+
+def _llm_pool(pool_id: str, address: str, sha: str) -> dict:
+    """The shell's answers while the app points at one LAN pool: its overview, and its LLMs tab's lists
+    (q.gguf, loaded; every pool here has a model of that name)."""
+    q = {"id": "q.gguf", "status": "ready", "status_reason": None, "sha256": sha, "size_gb": 0.5, "arch": "qwen3",
+         "uploaded": True, "heads": ["Studio"], "downloading": {}, "servable": True, "min_memory_gb": 2, "load": "loaded",
+         "held_by": [], "restorable": True}
+    return {"/api/overview": {"status": {"mode": "join", "url": address, "coordinator_up": True,
+                                         "coordinator_url": f"http://{address}:8765"},
+                              "pool": {"online": True, "nodes": [], "jobs": [], "capacity": {}}, "me": {"flops": 0}},
+            "/api/coord/inference/status": {"pool_id": pool_id, "model_controls": True, "nodes": [], "pipelines": [],
+                                            "models": [q]},
+            "/api/coord/v1/models": {"data": [{"id": "q.gguf"}]},
+            # what the pool would answer if a change reached it
+            "/api/coord/inference/models/remove": {"ok": True, "model": "q.gguf", "macs": [], "offline": [],
+                                                   "uploaded": True, "upload_error": None},
+            "/api/coord/inference/models/unload": {"ok": True, "pipelines": 1},
+            "/api/coord/inference/models/serving": {"ok": True, "serving": False, "pipelines": 1},
+            # the shell names the pool it read every answer from
+            "__headers__": {"x-compute-read-from": f"http://{address}:8765"}}
+
+
+# Every model button of the LLMs tab pressed, as rendered (Remove confirmed), and what reached the shell.
+PRESS_ALL = """
+  calls.length = 0; globalThis.asked = []; globalThis.toasts = [];
+  toast = (text, tone = "ok") => toasts.push([text, tone]);
+  window.confirm = (q) => { asked.push(q); return true; };
+  actions["llm-remove"]({ dataset: { model: "q.gguf" }, textContent: "Remove" });
+  actions["llm-unload"]({ dataset: { model: "q.gguf" }, textContent: "Unload" });
+  actions["llm-serving"]({ dataset: { model: "q.gguf", on: "0" }, textContent: "Stop serving" });
+"""
+SENT = '[calls.filter((c) => c.path.includes("/inference/models")).map((c) => [c.path, c.body]), asked.length, toasts]'
+CATALOG = ('[$("#l-catalog").innerHTML.includes("q.gguf"), jobCards.map((c) => c.buttons.map((b) => b.disabled)),'
+           ' ($("#l-catalog").innerHTML.match(/<p class="hint">([^<]*)</) || [])[1] || "", $("#l-pick").disabled]')
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_model_list_kept_while_the_service_is_away_is_read_only_and_sends_nothing(tmp_path):
+    """The finding: the LLMs tab listed pool A's models; the launcher then moved to pool B (a model of the
+    same name there) and the overview stopped answering. A's list stays on screen (PR #10: the last
+    figures, with the banner), but its buttons are off and say why, and a press sends nothing: no Remove,
+    Unload or Stop serving reaches B, not even the question."""
+    a = _llm_pool("pool-a", "10.0.0.8", "aaa")
+    b = {k: v for k, v in _llm_pool("pool-b", "10.0.0.9", "bbb").items() if k != "/api/overview"}   # not answering
+    live, gone, pressed = _dom_probes(tmp_path, [
+        {"routes": a},
+        {"routes": a, "run": JOB_CARDS + 'showTab("llm")', "probe": CATALOG},
+        {"routes": b, "run": "poll()", "probe": f'[$("#app-banner").hidden, {CATALOG}]'},
+        {"routes": b, "run": PRESS_ALL, "probe": SENT},
+    ])
+    assert live == [True, [[False, False, False]], "", False]   # Unload, Stop serving, Remove
+    banner_hidden, (listed, buttons, hint, pick) = gone
+    assert banner_hidden is False and listed is True              # the last list stays, under the banner
+    assert buttons == [[True, True, True]] and pick is True
+    assert hint == "The /compute service on this Mac is not answering: models can&#39;t be changed until it is back."
+    away = "The /compute service on this Mac is not answering: models can't be changed until it is back."
+    assert pressed == [[], 0, [[away, "bad"]] * 3]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_pool_change_drops_the_old_model_list_before_anything_can_act_on_it(tmp_path):
+    """Healthy polls, another pool: A's list leaves the screen as soon as the overview names pool B, before
+    B's list has loaded (it is slow here), and a button pressed on A's list sends nothing. Once B's list is
+    in, Remove names B and its own copy."""
+    a = _llm_pool("pool-a", "10.0.0.8", "aaa")
+    b = _llm_pool("pool-b", "10.0.0.9", "bbb")
+    slow = ('globalThis.realFetch = fetch; '
+            'fetch = (path, opts) => (path.includes("/inference/status") ? new Promise(() => {}) : realFetch(path, opts)); '
+            'poll()')
+    loaded = 'fetch = realFetch; loadLlm().then(renderLlm)'
+    remove = SENT.replace("asked.length, toasts", "asked.length, toasts, state.llm.netFor")
+    shown, moved, pressed, _, again = _dom_probes(tmp_path, [
+        {"routes": a},
+        {"routes": a, "run": JOB_CARDS + 'showTab("llm")', "probe": CATALOG},
+        {"routes": b, "run": slow, "probe": f"[state.llm.net, {CATALOG}]"},
+        {"routes": b, "run": PRESS_ALL, "probe": SENT},
+        {"routes": b, "run": loaded, "probe": "0"},
+        {"routes": b, "run": PRESS_ALL.split("actions[\"llm-unload\"]")[0], "probe": remove},
+    ])
+    assert shown[0] is True and shown[1] == [[False, False, False]]
+    net, (listed, buttons, _, _) = moved
+    assert net is None and listed is False and buttons == []      # gone at once, nothing left to press
+    gone = "q.gguf is not in this pool's list any more."
+    assert pressed == [[], 0, [[gone, "bad"]] * 3]
+    body = {"model": "q.gguf", "seen": {"pool": "pool-b", "sha256": "bbb", "status": "ready"}, "trash": True}
+    assert again[:2] == [[["/api/coord/inference/models/remove", body]], 1]
+    assert again[3] == "http://10.0.0.9:8765"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_change_pressed_on_a_list_names_the_pool_that_list_came_from(tmp_path):
+    """The page's status can be a poll old when a button is pressed, so each change says which pool its
+    list came from (X-Compute-List-From), taken as it is pressed, before Remove's question: the shell then
+    sends it there or nowhere. When the shell refuses, the toast gives its reason and the list leaves the
+    screen at once, saying it is loading until the pool's own list is in."""
+    a = _llm_pool("pool-a", "10.0.0.8", "aaa")
+    record = ('globalThis.realFetch = globalThis.realFetch || fetch; globalThis.listed = []; '
+              'fetch = (path, opts = {}) => { if (path.includes("/inference/models/")) '
+              'listed.push([path.split("/").pop(), (opts.headers || {})["x-compute-list-from"]]); '
+              'return realFetch(path, opts); }; window.confirm = () => true; ')
+    moving = ('window.confirm = () => { state.ov = { ...state.ov, status: { ...state.ov.status, '
+              'coordinator_url: "http://10.0.0.9:8765" } }; return true; }; ')
+    other = ("Nothing was changed: that list of models is from another pool, and /compute now points at a "
+             "different one. Look at the list again.")
+    refused = ('fetch = (path, opts = {}) => (path.endsWith("/inference/models/remove") ? Promise.resolve({ ok: false, '
+               f'status: 409, statusText: "x", text: async () => JSON.stringify({{ detail: {json.dumps(other)} }}) }})'
+               ' : realFetch(path, opts)); window.confirm = () => true; globalThis.toasts = []; '
+               'toast = (text, tone = "ok") => toasts.push([text, tone, state.llm.net, '
+               '$("#l-catalog").innerHTML.includes("Loading this pool\'s models…")]); ')
+    remove = 'actions["llm-remove"]({ dataset: { model: "q.gguf" }, textContent: "Remove" })'
+    unloaded, stopped, removed, shown = _dom_probes(tmp_path, [
+        {"routes": a},
+        {"routes": a, "run": JOB_CARDS + 'showTab("llm")', "probe": "0"},
+        {"routes": a, "run": record + 'actions["llm-unload"]({ dataset: { model: "q.gguf" }, textContent: "Unload" })',
+         "probe": "listed"},
+        {"routes": a, "run": record + 'actions["llm-serving"]({ dataset: { model: "q.gguf", on: "0" }, textContent: "x" })',
+         "probe": "listed"},
+        {"routes": a, "run": record + moving + remove, "probe": "listed"},
+        {"routes": a, "run": refused + remove, "probe": "toasts"},
+    ])[1:]
+    assert unloaded == [["unload", "http://10.0.0.8:8765"]]
+    assert stopped == [["serving", "http://10.0.0.8:8765"]]
+    assert removed == [["remove", "http://10.0.0.8:8765"]]        # as listed, not where the page looked after
+    assert shown == [[other, "bad", None, True]]                    # the list left the screen with the answer
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_list_is_labelled_with_the_pool_the_shell_read_it_from(tmp_path):
+    """The page's status still said pool A when the shell, already moved to pool B, answered the tab's reads
+    with B's list. The list is labelled B, as the shell says, not A: while the status says A it is locked;
+    once the poll catches up, a Remove confirmed on it names B, even if the page hears of A again while the
+    question is up (the shell then refuses it unless it still points at B). Two reads the shell took from
+    two pools, or one it does not name, make no list."""
+    a = _llm_pool("pool-a", "10.0.0.8", "aaa")
+    b = _llm_pool("pool-b", "10.0.0.9", "bbb")
+    behind = {**b, "/api/overview": a["/api/overview"]}             # the shell reads from B; the status says A
+    look = f"[state.llm.netFor, {CATALOG}]"
+    record = ('globalThis.realFetch = globalThis.realFetch || fetch; globalThis.listed = []; '
+              'fetch = (path, opts = {}) => { if (path.includes("/inference/models/")) '
+              'listed.push([path.split("/").pop(), (opts.headers || {})["x-compute-list-from"]]); '
+              'return realFetch(path, opts); }; ')
+    back_to_a = ('window.confirm = () => { state.ov = { ...state.ov, status: { ...state.ov.status, '
+                 'coordinator_url: "http://10.0.0.8:8765" } }; return true; }; ')
+    remove = 'actions["llm-remove"]({ dataset: { model: "q.gguf" }, textContent: "Remove" })'
+
+    def answered(where):   # the shell's word on where it read /v1/models (or on everything, "all")
+        return ('dropLlm(); fetch = (p, o) => realFetch(p, o).then((r) => ('
+                f'p.includes({json.dumps(where[0])}) ? {{ ...r, headers: {{ get: () => {json.dumps(where[1])} }} }} : r)); '
+                'loadLlm().then(renderLlm)')
+
+    locked, pressed, caught_up, removed, two_pools, unnamed = _dom_probes(tmp_path, [
+        {"routes": a},
+        {"routes": behind, "run": JOB_CARDS + 'showTab("llm")', "probe": look},
+        {"routes": behind, "run": PRESS_ALL, "probe": SENT},
+        {"routes": b, "run": "poll()", "probe": look},
+        # (a new toasts list: probes are kept as live values until the end, and this Remove toasts)
+        {"routes": b, "run": "globalThis.toasts = []; " + record + back_to_a + remove, "probe": "listed"},
+        {"routes": b, "run": answered(["/v1/models", "http://10.0.0.8:8765"]), "probe": look},
+        {"routes": b, "run": answered(["/api/coord/", None]), "probe": look},
+    ])
+    assert locked == ["http://10.0.0.9:8765", [True, [[True, True, True]],
+                                               "This list is from another pool: it reloads in a moment.", False]]
+    assert pressed == [[], 0, [["This list is from another pool: it reloads in a moment.", "bad"]] * 3]
+    assert caught_up == ["http://10.0.0.9:8765", [True, [[False, False, False]], "", False]]
+    assert removed == [["remove", "http://10.0.0.9:8765"]]         # the pool it was read from
+    assert two_pools == unnamed == ["", [False, [], "", False]]   # no list ("Loading this pool's models…")
 
 
 # A build that runs beside another /compute on the same Mac (scripts/macos/build_dmg.sh) takes its

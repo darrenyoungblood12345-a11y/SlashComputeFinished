@@ -24,6 +24,7 @@ from slashcompute.pipeline.stage import merge_checkpoints
 log = logging.getLogger(__name__)
 
 _ADAPTER_KEY = re.compile(r"^adapter/layers\.L(\d+)\.(.+)$")
+_MERGED_NAME = re.compile(r"^step_(\d+)\.safetensors$")
 
 
 def _write_atomic(path: Path, write: Callable[[Path], None]) -> None:
@@ -52,6 +53,11 @@ class CheckpointStore:
 
     def merged_path(self, job_id: str, step: int) -> Path:
         return self.job_dir(job_id) / "ckpt" / f"step_{step:06d}.safetensors"
+
+    def merged_steps(self, job_id: str) -> list[int]:
+        """The steps that have a merged checkpoint file on disk."""
+        return [int(m.group(1)) for p in (self.job_dir(job_id) / "ckpt").glob("step_*")
+                if (m := _MERGED_NAME.match(p.name))]
 
     def store_stage(self, job_id: str, epoch: int, step: int, stage_idx: int, data: bytes,
                     num_stages: int, merge: bool = True) -> Optional[Path]:

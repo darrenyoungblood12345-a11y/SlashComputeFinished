@@ -73,3 +73,23 @@
 - Before reviewing or changing anything in a fresh worktree (a design critique counts), run
   `git fetch finished && git rev-list --count HEAD..finished/main`: this one was 151 commits behind, so the
   critique scored a UI with a tab and a sign-in form that no longer exist, and the fix had to be redone.
+- A consequence written in another transaction than its verdict is lost by a stop between the two (the rewind
+  after a failed check). Write the intent with the verdict and apply it at the next start, idempotently.
+- Settling a check the moment a node disconnects punishes what the node could still do after it reconnects.
+  Leave the check open until the longest an honest node can need, and say what that is in one place
+  (`_fetch_due`).
+- A rule that reads a free-text detail (`r.detail != LEFT_DETAIL`) breaks when another fix writes a second
+  wording for the same case. Use one constant in every writer, and test the rule through the path that writes it.
+- A file format written by hand needs a test that reads it back with the reader the other side uses, for every
+  type the writer accepts and for a scalar: the dtype table listed float64, which MLX cannot read, and
+  `np.ascontiguousarray` turned a scalar into shape `(1,)`.
+- A change to a list that the page shows must name what it was pressed on (pool, copy, status), and the server
+  refuses it when that is no longer true. A page that only checks its own state deletes from the wrong pool.
+- Bill from what the coordinator can work out itself (the rows of the batch), not from a ceiling plus the node's
+  word. A cap that is 30 to 75 times the real cost is a price list for lying.
+- A count that starts again with every epoch is a count the node resets: it ends its own epoch whenever it likes.
+- A check on the server cannot protect a server that predates it. When old and new pools mix, the party that is
+  always the page's own version (the shell) has to refuse, before anything is forwarded.
+- Label what is on screen with where it was read from, as the reader of it reports, not with where the page
+  believes it points: the page's belief is a poll old. And have a second person try the real page; both holes
+  in the model-list fix passed its own tests.

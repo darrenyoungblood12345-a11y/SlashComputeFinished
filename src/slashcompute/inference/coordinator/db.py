@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 from contextlib import contextmanager
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY, value TEXT     -- pool_id: this pool's identity (see pool_id())
+);
 CREATE TABLE IF NOT EXISTS models (
   id TEXT PRIMARY KEY,                 -- GGUF file name (first shard)
   sha256 TEXT, size_bytes INTEGER, arch TEXT, moe INTEGER,
@@ -78,6 +82,14 @@ def connect(path: str) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     return conn
+
+
+def pool_id(conn: sqlite3.Connection) -> str:
+    """This pool's identity: made once and kept with its models, so it is the same after a restart, and
+    another pool (another database) has its own. The LLMs tab names it back with every change it asks for,
+    so a list read from one pool can never change another."""
+    conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('pool_id', ?)", (secrets.token_hex(8),))
+    return conn.execute("SELECT value FROM meta WHERE key='pool_id'").fetchone()["value"]
 
 
 @contextmanager

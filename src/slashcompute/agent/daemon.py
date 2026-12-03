@@ -51,14 +51,31 @@ log = logging.getLogger(__name__)
 RECONNECT_MAX_S = 15.0
 FETCH_STOP_GRACE_S = 2.0        # a stopped download gets this long to exit before SIGKILL
 FETCH_LOG_EVERY_S = 30.0
-# A sandboxed worker answers a bundle request between two compute calls (they run on its event
-# loop), so the answer can take as long as one of them. After this long the step is reported
-# as not held.
+# A sandboxed worker answers a bundle request from its stdin thread, without waiting for the
+# compute call it is in (``worker._serve_stdin``). One that has not answered is waited for until
+# the coordinator stops waiting (``VerifyFetch.wait_s``), or this long when it did not say; then
+# the step is reported as not answered, never as not held: the worker never said it was gone.
 BUNDLE_ANSWER_TIMEOUT_S = 60.0
 BUNDLE_STOP_GRACE_S = 2.0       # a worker being stopped gets this long to answer what was asked
+# A sampled step's upload that cannot reach the coordinator is tried again after each of these
+# pauses, as a checkpoint's is (``worker.upload_checkpoint``), then every
+# BUNDLE_UPLOAD_STEADY_DELAY_S for as long as the coordinator said it waits (``VerifyFetch.
+# wait_s``), stopping BUNDLE_UPLOAD_MARGIN_S short of that. A coordinator that does not say gets
+# these pauses only, which fit inside its default wait (120 s).
+BUNDLE_UPLOAD_RETRY_DELAYS_S = (2.0, 4.0, 8.0, 16.0)
+BUNDLE_UPLOAD_STEADY_DELAY_S = 15.0
+BUNDLE_UPLOAD_MARGIN_S = 5.0
+# Connecting for an upload gets this long, and never more than the coordinator still waits: an
+# address that drops packets held one attempt for the whole HTTP timeout (120 s).
+BUNDLE_CONNECT_TIMEOUT_S = 10.0
 # On the way out, how long to wait for the coordinator to have our last reports and the sampled
 # steps it asks for on reading them.
 LEAVE_FLUSH_S = 10.0
+# A new session (the coordinator dropped us, or restarted) settles nothing: a step it sampled in
+# the old one is asked for again once we are back, for as long as it still waits for it (about
+# three minutes after sampling, by default). The bundles the old session had not settled are kept
+# this long, then deleted unless asked for.
+OLD_SESSION_KEEP_S = 600.0
 
 
 def _rejection(e: Exception) -> str:
@@ -219,6 +236,10 @@ class Daemon:
         # one it has not decided whether to sample that step, so the step's bundle is kept.
         self._unsettled: dict[int, tuple[str, int, int]] = {}
         self._asked: set[tuple[str, int, int]] = set()   # (job, epoch, step) sampled so far
+        # (job, epoch, step) a session that ended had not settled (see OLD_SESSION_KEEP_S).
+        self._old_session: set[tuple[str, int, int]] = set()
+        # verify id -> the latest request for it: only that one's answer is reported.
+        self._answering: dict[str, VerifyFetch] = {}
         self._uploads = 0                           # sampled steps being saved and uploaded
         self._tasks: set[asyncio.Task] = set()
         self._stop = asyncio.Event()
@@ -319,15 +340,42 @@ class Daemon:
         with contextlib.suppress(OSError):
             bundle_path(self.opt.paths.job_dir(job_id, epoch), step).unlink(missing_ok=True)
 
+    def _keep_old_session(self, steps: set[tuple[str, int, int]]) -> None:
+        """A session ended with these steps unsettled: keep their bundles for
+        OLD_SESSION_KEEP_S (read when it runs out), then let go of those nobody asked for."""
+        if not steps:
+            return
+        self._old_session |= steps
+        asyncio.get_running_loop().call_later(OLD_SESSION_KEEP_S, self._forget_old_session,
+                                              frozenset(steps))
+
+    def _forget_old_session(self, steps: frozenset[tuple[str, int, int]]) -> None:
+        self._old_session -= steps
+        for job_id, epoch, step in steps:
+            self._discard_bundle(job_id, epoch, step)
+
     def _sweep_bundles(self, stage: _Stage) -> None:
         """``stage``'s worker is gone. On its way out it left the steps it believed unreported
         on disk; drop those the coordinator had in fact acknowledged and never asked for (the
-        rest go when their acknowledgement comes, see ``_acknowledged``)."""
+        rest go when their acknowledgement comes, see ``_acknowledged``).
+
+        A step it did not leave there (the worker crashed or was killed, the disk failed) can
+        no longer be handed over, so its report is taken back: if the coordinator has not read
+        it yet, it never will, and it neither pays for that step nor asks for it. That is the
+        only way to lose a bundle without being blamed for it, and it costs the step: it is
+        decided before the coordinator samples, so it cannot be kept for the steps it samples."""
         asg = stage.asg
-        unread = {step for job_id, epoch, step in self._unsettled.values()
+        job_dir = self.opt.paths.job_dir(asg.job_id, asg.epoch)
+        for seq, (job_id, epoch, step) in list(self._unsettled.items()):
+            if stage.matches(job_id, epoch) and not bundle_path(job_dir, step).is_file():
+                log.warning("job %s epoch %d: the bundle of step %d is gone; its report is "
+                            "taken back if it has not been read", job_id, epoch, step)
+                del self._unsettled[seq]
+                self._outbox.drop(seq)
+        unread = {step for job_id, epoch, step in (*self._unsettled.values(), *self._old_session)
                   if stage.matches(job_id, epoch)}
         with contextlib.suppress(OSError):
-            for path in self.opt.paths.job_dir(asg.job_id, asg.epoch).glob("bundle_*.safetensors"):
+            for path in job_dir.glob("bundle_*.safetensors"):
                 step = path.stem.removeprefix("bundle_")
                 if step.isdigit() and int(step) not in unread:
                     self._discard_bundle(asg.job_id, asg.epoch, int(step))
@@ -450,11 +498,11 @@ class Daemon:
     async def _on_welcome(self, ws, welcome: Welcome) -> None:
         if not welcome.resumed:
             # A fresh session: the coordinator knows nothing of a stage we kept running
-            # or of messages we were holding for it.
+            # or of messages we were holding for it. It may still ask again for a step it
+            # sampled in the old session, so those bundles are kept a while.
             if self._stage is not None:
                 await self._release_orphaned_stage()
-            for job_id, epoch, step in self._unsettled.values():
-                self._discard_bundle(job_id, epoch, step)     # it will never ask for these
+            self._keep_old_session(set(self._unsettled.values()))
             self._unsettled.clear()
             self._outbox, self._inbox = Outbox(), Inbox()
         self._reliable, self._grace = welcome.session, welcome.reconnect_grace_s
@@ -796,6 +844,12 @@ class Daemon:
                 # A sampled step asked for just before this stop (the coordinator does both at
                 # once for the step that spends a job's budget): let the worker answer first.
                 await asyncio.wait(list(stage.bundles.values()), timeout=BUNDLE_STOP_GRACE_S)
+            if proc.stdin is not None:
+                # Its steps the coordinator has not acknowledged go to disk now, from its stdin
+                # thread: in a long compute call it would not get to its SIGTERM handler (which
+                # does the same) before it is killed, and they would go with it.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError, RuntimeError):
+                    proc.stdin.write(b'{"type":"release"}\n')
             with contextlib.suppress(ProcessLookupError):
                 proc.terminate()
             try:
@@ -816,8 +870,12 @@ class Daemon:
             ))
 
     async def _on_fetch(self, msg: VerifyFetch) -> None:
+        # When the coordinator stops waiting for the bundle, by our clock (None: it didn't say).
+        until = None if msg.wait_s is None else time.monotonic() + msg.wait_s
         dest = bundle_path(self.opt.paths.job_dir(msg.job_id, msg.epoch), msg.step)
         self._asked.add((msg.job_id, msg.epoch, msg.step))
+        # Asked again (we came back in a new session): this request's answer is the one sent.
+        self._answering[msg.verify_id] = msg
         self._uploads += 1                       # until _send_bundle is through (see _flush)
         # Only the stage that ran the step holds its bundle; another job's ring must not answer.
         # A stage that has just ended still does: its last steps are sampled as it winds down.
@@ -826,24 +884,29 @@ class Daemon:
         if held is not None and held.proc is not None:
             # A sandboxed worker holds the ring. It is asked now, so the request is on its
             # pipe before whatever follows this message (a CancelStage, say) is handled, but
-            # its answer is awaited in a task: it may be a compute call away, and this loop
-            # must keep reading.
+            # its answer is awaited in a task, and this loop must keep reading.
             answer = self._ask_worker_for_bundle(held, msg.step)
 
-            async def saved() -> bool:
+            async def saved() -> Optional[bool]:
+                wait = (BUNDLE_ANSWER_TIMEOUT_S if until is None
+                        else max(until - time.monotonic(), 0.0))
                 try:
-                    return await asyncio.wait_for(asyncio.shield(answer), BUNDLE_ANSWER_TIMEOUT_S)
+                    return await asyncio.wait_for(asyncio.shield(answer), wait)
                 except asyncio.TimeoutError:
-                    return False
+                    return None                  # no answer, which is not "not held"
 
-            self._spawn(self._send_bundle(msg, dest, saved))
+            self._spawn(self._send_bundle(msg, dest, saved, until))
             return
+        # An in-process ring is read now, for the same reason. The upload runs in a task too:
+        # it is tried again while the coordinator cannot be reached, and this loop must keep
+        # reading meanwhile.
         session = held.session if held is not None else None
-
-        async def save() -> bool:
-            return bool(session and session.save_bundle(msg.step, dest))
-
-        await self._send_bundle(msg, dest, save)
+        saved = asyncio.get_running_loop().create_future()
+        try:
+            saved.set_result(bool(session and session.save_bundle(msg.step, dest)))
+        except Exception as e:
+            saved.set_exception(e)               # reported by _send_bundle
+        self._spawn(self._send_bundle(msg, dest, lambda: saved, until))
 
     def _ask_worker_for_bundle(self, stage: _Stage, step: int) -> asyncio.Future:
         """Ask ``stage``'s sandboxed worker to save what it holds for ``step`` into the job
@@ -863,25 +926,68 @@ class Daemon:
         return answer
 
     async def _send_bundle(self, msg: VerifyFetch, dest: Path,
-                           save: Callable[[], Awaitable[bool]]) -> None:
+                           save: Callable[[], Awaitable[Optional[bool]]],
+                           until: Optional[float]) -> None:
         """Upload the bundle ``save`` puts at ``dest`` and tell the coordinator, also when
         there is none. A stage that has stopped left its unreported steps at ``dest`` itself
-        (``StageCompute.release_ring``), so the file counts whoever wrote it."""
-        error = None
+        (``StageCompute.release_ring``), so the file counts whoever wrote it. ``save`` gives
+        None when the stage did not answer in time."""
+        error = kind = None
         try:
-            if await save() or await asyncio.to_thread(dest.is_file):
-                await asyncio.to_thread(self._upload, f"/verify/{msg.verify_id}/bundle", dest)
+            saved = await save()
+            if saved or await asyncio.to_thread(dest.is_file):
+                await self._upload_bundle(f"/verify/{msg.verify_id}/bundle", dest, until)
+            elif saved is None:
+                error = "the stage did not answer in time"
             else:
-                error = "bundle no longer held"
+                error, kind = "bundle no longer held", "not_held"
+        except httpx.TransportError as e:
+            # Still here, so the coordinator keeps waiting for it (see VerifyBundleReady).
+            log.warning("verify bundle upload could not reach the coordinator: %s", e)
+            error, kind = f"bundle upload failed: {e}", "unreachable"
         except Exception as e:           # the coordinator must hear back, and the session must survive
             log.exception("verify bundle upload failed")
             error = f"bundle upload failed: {e}"
         finally:
             self._uploads -= 1
+        if self._answering.get(msg.verify_id) is not msg:
+            return                       # asked again meanwhile: that request answers
+        del self._answering[msg.verify_id]
         await self.send(VerifyBundleReady(
             verify_id=msg.verify_id, job_id=msg.job_id, stage_idx=msg.stage_idx,
-            step=msg.step, path=None if error else str(dest), error=error,
+            step=msg.step, path=None if error else str(dest), error=error, error_kind=kind,
         ))
+
+    async def _upload_bundle(self, path: str, src: Path, until: Optional[float]) -> None:
+        """Upload a sampled step's bundle, trying again while the coordinator cannot be reached
+        (a blip must not cost the epoch's earnings): until shortly before ``until``, or on the
+        fixed schedule when the coordinator did not say how long it waits, and never once the
+        agent stops. An HTTP error is the coordinator's answer, and final."""
+        pauses = iter(BUNDLE_UPLOAD_RETRY_DELAYS_S)
+        while True:
+            try:
+                await asyncio.to_thread(self._upload, path, src, self._bundle_timeout(until))
+                return
+            except httpx.TransportError as e:
+                delay = next(pauses, None if until is None else BUNDLE_UPLOAD_STEADY_DELAY_S)
+                if delay is not None and until is not None:
+                    # The last try comes just before the coordinator stops waiting, not after.
+                    delay = min(delay, until - BUNDLE_UPLOAD_MARGIN_S - time.monotonic())
+                if delay is None or delay <= 0:
+                    raise
+                log.warning("verify bundle upload failed (%s); retrying in %.0fs", e, delay)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), delay)
+                if self._stop.is_set():
+                    raise
+
+    def _bundle_timeout(self, until: Optional[float]) -> httpx.Timeout:
+        """The client's own timeout, but a short connect that cannot outlast the coordinator's
+        wait (it still gets a second when that is nearly over)."""
+        connect = BUNDLE_CONNECT_TIMEOUT_S
+        if until is not None:
+            connect = max(min(connect, until - time.monotonic()), 1.0)
+        return httpx.Timeout(self.opt.http.timeout, connect=connect)
 
     async def _on_verify(self, msg: VerifyRequest) -> None:
         # Downloads, replays and uploads run off the event loop so heartbeats keep flowing.
@@ -905,8 +1011,8 @@ class Daemon:
             log.exception("verify %s failed", msg.kind)
             await self.send(VerifyResult(verify_id=msg.verify_id, kind=msg.kind, error=str(e)))
 
-    def _upload(self, path: str, src: Path) -> None:
-        self.opt.http.put_bytes(path, src.read_bytes())
+    def _upload(self, path: str, src: Path, timeout: Optional[httpx.Timeout] = None) -> None:
+        self.opt.http.put_bytes(path, src.read_bytes(), timeout=timeout)
 
     async def shutdown(self) -> None:
         if self._stopping:  # a second SIGTERM while draining

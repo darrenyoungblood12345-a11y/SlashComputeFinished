@@ -297,6 +297,10 @@ def victim_job(env, request):
     asg = P.parse_coordinator_message(honest.receive_text())
     assert isinstance(asg, P.StageAssignment)
     bad = _node(client, "attacker", attacker, mem=1 << 20)
+    deadline = time.time() + 10
+    while core._rows.get(asg.job_id) is None:   # read off the loop since the job was submitted
+        assert time.time() < deadline, "the dataset's rows were never read"
+        time.sleep(0.02)
     yield client, core, asg, honest, bad, core.auth.session_user(attacker).id
     honest.__exit__(None, None, None)
     bad.__exit__(None, None, None)
@@ -316,9 +320,24 @@ def test_unassigned_node_cannot_bill_another_users_job(victim_job):
 
     honest.send_text(P.dump(P.StepMetrics(
         job_id=asg.job_id, epoch=asg.epoch, stage_idx=0, step=1, loss=0.1,
-        in_digest="x", out_digest="y", usage=_usage(1e9))))
+        in_digest="x", out_digest="y", usage=_usage(_row_cost(core, asg, 1)))))
     _flush(core, honest, "honest")
-    assert client.get(f"/jobs/{asg.job_id}").json()["spent_flops"] == 1e9
+    assert client.get(f"/jobs/{asg.job_id}").json()["spent_flops"] == _row_cost(core, asg, 1)
+
+
+def _row_cost(core, asg, step):
+    """What an honest stage meters for ``step``: its rows drawn and padded as the first stage
+    draws and pads them (make_batch)."""
+    from slashcompute.metering import stage_step_flops
+    from slashcompute.pipeline.data import load_examples, make_batch
+    from slashcompute.pipeline.model_profile import profile_model
+
+    spec = asg.spec
+    batch = make_batch(load_examples(core.dataset_path(asg.job_id), spec.model, spec.max_seq_len),
+                       step, spec.batch_size, spec.seed)
+    return stage_step_flops(profile_model(spec.model), asg.layer_start, asg.layer_end,
+                            batch.inputs.size, batch.inputs.shape[1],
+                            asg.layer_end == asg.num_layers)
 
 
 def _stage_cost(asg):
@@ -341,16 +360,18 @@ def _step(asg, step, flops):
 
 def test_assigned_node_cannot_bill_more_than_its_stage_can_cost(victim_job):
     """The node that holds the stage used to name its own price: one step claiming the whole
-    budget was paid in full and ended the job as "FLOP budget spent"."""
+    budget was paid in full and ended the job as "FLOP budget spent". Then it could still
+    claim the most any step could cost, every row as long as the job allows, for a batch of
+    short rows; it is billed what the rows of that step cost."""
     client, core, asg, honest, bad, _ = victim_job
     host_id = core.registry.get("honest").user_id
     honest.send_text(_step(asg, 1, 1e15))
     _flush(core, honest, "honest")
     job = client.get(f"/jobs/{asg.job_id}").json()
-    assert job["spent_flops"] == _stage_cost(asg) < 1e10
+    assert job["spent_flops"] == _row_cost(core, asg, 1) < _stage_cost(asg) / 25
     assert job["status"] not in ("cancelled", "failed") and job["error"] is None
     # held for the node at that price, and not paid before the epoch's checks are in
-    assert core.credits.pending_earnings(host_id) == _stage_cost(asg)
+    assert core.credits.pending_earnings(host_id) == _row_cost(core, asg, 1)
     assert core.credits.lifetime_earned(host_id) == 0.0
 
 
@@ -361,12 +382,12 @@ def test_a_step_claim_that_is_not_a_cost_cannot_corrupt_the_budget(victim_job, c
     honest.send_text(_step(asg, 2, 1e6))
     _flush(core, honest, "honest")
     spent = client.get(f"/jobs/{asg.job_id}").json()["spent_flops"]
-    assert spent == (_stage_cost(asg) if claim > 0 else 0) + 1e6
+    assert spent == (_row_cost(core, asg, 1) if claim > 0 else 0) + 1e6
 
 
 def test_only_steps_the_epoch_can_run_are_billed(victim_job):
     """A job of 50 steps resumed from step 10 has steps 11..50 left: nothing else is billable,
-    so a stage can never bill more than those steps at the most a step can cost."""
+    so a stage can never bill more than what the rows of those steps cost."""
     client, core, asg, honest, bad, _ = victim_job
     core.jobs[asg.job_id].current.resume_step = 10
     for step in (-3, 0, 10, 51, 10**9):
@@ -383,25 +404,26 @@ def test_only_steps_the_epoch_can_run_are_billed(victim_job):
         assert time.time() < deadline, "heartbeat never handled"
         time.sleep(0.02)
     job = client.get(f"/jobs/{asg.job_id}").json()
-    assert job["spent_flops"] == pytest.approx(40 * _stage_cost(asg))
+    assert job["spent_flops"] == pytest.approx(sum(_row_cost(core, asg, s) for s in range(11, 51)))
     assert [r.step for r in core.ledger.job_records(asg.job_id)] == list(range(11, 51))
     assert job["status"] not in ("cancelled", "failed")
 
 
-@pytest.mark.parametrize("victim_job", [1e9], indirect=True)
+@pytest.mark.parametrize("victim_job", [1e7], indirect=True)
 def test_step_that_spends_the_budget_is_still_verified(victim_job):
     """The step that used up the budget cancelled the job and returned before the
     verification policy saw it, so the last (and largest possible) payout was never checked."""
     client, core, asg, honest, bad, _ = victim_job
     core.cfg.verify_rate = 1.0
-    honest.send_text(_step(asg, 1, _stage_cost(asg)))          # more than the 1e9 budget
+    assert _row_cost(core, asg, 1) > 1e7
+    honest.send_text(_step(asg, 1, _stage_cost(asg)))          # more than the 1e7 budget
     fetch = P.parse_coordinator_message(honest.receive_text())
     assert isinstance(fetch, P.VerifyFetch)                    # asked before the stage is stopped
     assert (fetch.job_id, fetch.epoch, fetch.stage_idx, fetch.step) == (asg.job_id, asg.epoch, 0, 1)
     assert isinstance(P.parse_coordinator_message(honest.receive_text()), P.CancelStage)
     _flush(core, honest, "honest")
     job = client.get(f"/jobs/{asg.job_id}").json()
-    assert (job["status"], job["error"], job["spent_flops"]) == ("cancelled", "FLOP budget spent", 1e9)
+    assert (job["status"], job["error"], job["spent_flops"]) == ("cancelled", "FLOP budget spent", 1e7)
     [v] = [v for v in client.get("/verifications").json() if v["kind"] == "replay"]
     assert (v["job_id"], v["step"], v["target_node_id"]) == (asg.job_id, 1, "honest")
 

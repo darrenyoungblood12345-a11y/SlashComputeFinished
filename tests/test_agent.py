@@ -220,16 +220,23 @@ def _verify_daemon(tmp_path):
 
 
 @pytest.mark.parametrize("status", [None, 413])
-async def test_failed_bundle_upload_is_reported_not_raised(tmp_path, status):
-    """The stage must answer VerifyFetch with an error instead of crashing on a failed upload."""
+async def test_failed_bundle_upload_is_reported_not_raised(tmp_path, monkeypatch, status):
+    """The stage must answer VerifyFetch with an error instead of crashing on a failed upload.
+    A coordinator it cannot reach is tried again first (this one is older and does not say how
+    long it waits: the fixed schedule), and the answer says the bundle is still here; an answer
+    from the coordinator (413) is final."""
     import httpx
 
+    from slashcompute.agent import daemon as daemon_mod
     from slashcompute.common.protocol import VerifyBundleReady, VerifyFetch
 
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (0.01, 0.01, 0.01, 0.01))
     daemon, sent = _verify_daemon(tmp_path)
     daemon._stage = _held_stage()
+    calls = []
 
-    def put_bytes(path, data, params=None):
+    def put_bytes(path, data, params=None, timeout=None):
+        calls.append(path)
         req = httpx.Request("POST", "http://127.0.0.1:9931" + path)
         if status is None:
             raise httpx.ConnectError("connection refused", request=req)
@@ -237,9 +244,184 @@ async def test_failed_bundle_upload_is_reported_not_raised(tmp_path, status):
 
     daemon.opt.http.put_bytes = put_bytes
     await daemon._on_fetch(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3))
+    await _until(lambda: sent)
     [reply] = sent
     assert isinstance(reply, VerifyBundleReady) and reply.verify_id == "v1"
     assert reply.path is None and "upload failed" in reply.error
+    if status is None:
+        assert len(calls) == 5 and reply.error_kind == "unreachable"
+    else:
+        assert len(calls) == 1 and reply.error_kind is None
+    assert daemon._uploads == 0
+
+
+async def test_a_bundle_upload_that_cannot_reach_the_coordinator_is_tried_again(tmp_path, monkeypatch):
+    """One failed upload used to be reported at once, and the coordinator took the step as kept
+    back: everything the Mac had earned in the epoch so far was lost to a network blip."""
+    import httpx
+
+    from slashcompute.agent import daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (0.01, 0.01, 0.01, 0.01))
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    calls = []
+
+    def put_bytes(path, data, params=None, timeout=None):
+        calls.append(data)
+        if len(calls) < 3:
+            raise httpx.ConnectError("connection refused",
+                                     request=httpx.Request("POST", "http://c" + path))
+
+    daemon.opt.http.put_bytes = put_bytes
+    await daemon._handle(_fetch("v1"))
+    await _until(lambda: _bundle_replies(sent))
+    reply = _bundle_replies(sent)["v1"]
+    assert calls == [b"bundle"] * 3                          # two blips, then through
+    assert reply.error is None and reply.error_kind is None and reply.path
+
+
+async def test_uploading_a_bundle_does_not_hold_up_the_message_loop(tmp_path):
+    """An in-process stage's bundle was uploaded inside the message loop: with retries, a
+    coordinator out of reach would have kept a CancelStage behind it unread for half a minute."""
+    import threading
+
+    from slashcompute.agent.daemon import _Stage
+    from slashcompute.common.protocol import CancelStage, StageFinished
+
+    daemon, sent = _verify_daemon(tmp_path)
+    stage = daemon._stage = _Stage(_assignment(), session=_FakeSession())
+    gate = threading.Event()
+    daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: gate.wait(10)
+    try:
+        await asyncio.wait_for(daemon._handle(_fetch("v1")), 5)
+        await asyncio.wait_for(daemon._handle(CancelStage(job_id="j", epoch=1)), 5)
+        assert stage.session.cancelled
+        assert [m.reason for m in sent if isinstance(m, StageFinished)] == ["cancelled"]
+        assert not _bundle_replies(sent) and daemon._uploads == 1   # still uploading
+    finally:
+        gate.set()
+    await _until(lambda: _bundle_replies(sent))
+    assert _bundle_replies(sent)["v1"].error is None and daemon._uploads == 0
+
+
+async def test_a_bundle_upload_stops_trying_when_the_agent_stops(tmp_path, monkeypatch):
+    """Stop waits a little for sampled steps to be uploaded, then the retries end with it."""
+    import httpx
+
+    from slashcompute.agent import daemon as daemon_mod
+    from slashcompute.agent.daemon import _Stage
+
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (30.0, 30.0, 30.0, 30.0))
+    monkeypatch.setattr(daemon_mod, "LEAVE_FLUSH_S", 0.2)
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _Stage(_assignment(), session=_FakeSession())
+    calls = []
+
+    def put_bytes(path, data, params=None, timeout=None):
+        calls.append(path)
+        raise httpx.ConnectError("connection refused",
+                                 request=httpx.Request("POST", "http://c" + path))
+
+    daemon.opt.http.put_bytes = put_bytes
+    await daemon._handle(_fetch("v1"))
+    await _until(lambda: calls)                              # failed once, waiting to try again
+    await asyncio.wait_for(daemon.shutdown(), 5)
+    await _until(lambda: _bundle_replies(sent) and not daemon._tasks, 2)
+    reply = _bundle_replies(sent)["v1"]
+    assert len(calls) == 1 and reply.error_kind == "unreachable" and daemon._uploads == 0
+
+
+async def test_a_bundle_upload_keeps_trying_for_as_long_as_the_coordinator_waits(tmp_path, monkeypatch):
+    """The agent gave up after about 30 s while the coordinator waits 120 s: a longer outage
+    still cost the epoch. It tries until shortly before the wait the coordinator announced has
+    passed, and then says it could not get through."""
+    import time
+
+    import httpx
+
+    from slashcompute.agent import daemon as daemon_mod
+    from slashcompute.common.protocol import VerifyFetch
+
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (0.01, 0.01, 0.01, 0.01))
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_STEADY_DELAY_S", 0.01)
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_MARGIN_S", 0.3)
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    tries = []
+
+    def put_bytes(path, data, params=None, timeout=None):
+        tries.append(time.monotonic())
+        raise httpx.ConnectError("connection refused",
+                                 request=httpx.Request("POST", "http://c" + path))
+
+    daemon.opt.http.put_bytes = put_bytes
+    start = time.monotonic()
+    await daemon._handle(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3,
+                                     wait_s=1.0))
+    await _until(lambda: _bundle_replies(sent), 5)
+    answered = time.monotonic() - start
+    assert _bundle_replies(sent)["v1"].error_kind == "unreachable"
+    assert len(tries) > 5 and tries[-1] - start > 0.5           # well past the fixed schedule
+    assert answered < 1.0                                       # and done before it stops waiting
+
+
+async def test_one_slow_connect_cannot_outlast_the_coordinators_wait(tmp_path):
+    """Connecting had the whole HTTP timeout (120 s): an address that drops packets used up the
+    coordinator's wait in one try. The rest of an upload keeps the client's own timeout."""
+    import threading
+    import time
+
+    import httpx
+
+    from slashcompute.agent import daemon as daemon_mod
+    from slashcompute.common.protocol import VerifyFetch
+
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    released, timeouts = threading.Event(), []
+
+    def put_bytes(path, data, params=None, timeout=None):
+        timeouts.append(timeout)                                # no answer until the connect gives up
+        released.wait(timeout.connect if timeout is not None else 120)
+        raise httpx.ConnectTimeout("timed out", request=httpx.Request("POST", "http://c" + path))
+
+    daemon.opt.http.put_bytes = put_bytes
+    start = time.monotonic()
+    try:
+        await daemon._handle(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3,
+                                         wait_s=1.2))
+        await _until(lambda: _bundle_replies(sent), 5)
+    finally:
+        released.set()
+    assert time.monotonic() - start < 1.2 + 0.5
+    assert _bundle_replies(sent)["v1"].error_kind == "unreachable"
+    [first] = timeouts
+    assert first.connect <= 1.2 and first.read == first.write == daemon.opt.http.timeout
+
+    daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: timeouts.append(timeout)
+    await daemon._handle(_fetch("v2"))                          # an older coordinator says nothing
+    await _until(lambda: "v2" in _bundle_replies(sent))
+    assert timeouts[1].connect == daemon_mod.BUNDLE_CONNECT_TIMEOUT_S < daemon.opt.http.timeout
+
+
+def test_a_timeout_given_to_one_upload_applies_to_that_upload_only(monkeypatch):
+    import httpx
+
+    from slashcompute.agent.http import CoordHTTP
+
+    seen = []
+
+    class Answer:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: (seen.append(kw["timeout"]), Answer())[1])
+    http = CoordHTTP("http://127.0.0.1:9", timeout=120.0)
+    short = httpx.Timeout(120.0, connect=10.0)
+    http.put_bytes("/verify/v/bundle", b"x", timeout=short)
+    http.put_bytes("/jobs/j/checkpoints/1", b"x", {"stage": 0})
+    assert seen == [short, 120.0]
 
 
 async def test_replay_does_not_block_the_event_loop(tmp_path, monkeypatch):
@@ -820,6 +1002,7 @@ async def test_stale_stage_commands_are_ignored(tmp_path):
     await daemon._handle(CancelStage(job_id="other", epoch=2))
     await daemon._on_fetch(VerifyFetch(verify_id="v", job_id="j", epoch=1, stage_idx=0, step=3))
     assert not session.drained and not session.cancelled and daemon._stage is stage
+    await _until(lambda: sent)                        # the answer goes out from a task
     assert sent[-1].error == "bundle no longer held"  # epoch 1's ring is not this one
 
     await daemon._handle(Drain(job_id="j", epoch=2))
@@ -893,7 +1076,7 @@ def _bundle_daemon(tmp_path, monkeypatch, wrap=None, home=None):
             "slashcompute.agent.daemon.wrap_command",
             wrap or (lambda cmd, *_: [sys.executable, "-c", _BUNDLE_WORKER, *cmd[3:]]))
     uploads = {}
-    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: uploads.__setitem__(path, data)
     return daemon, sent, uploads
 
 
@@ -930,6 +1113,7 @@ async def test_sampled_step_is_fetched_from_a_sandboxed_worker(tmp_path, monkeyp
         await _until(lambda: len(_bundle_replies(sent)) == 4, 30)
         replies = _bundle_replies(sent)
         assert {replies[v].error for v in ("v2", "v3", "v4")} == {"bundle no longer held"}
+        assert {replies[v].error_kind for v in ("v2", "v3", "v4")} == {"not_held"}
         assert all(replies[v].path is None for v in ("v2", "v3", "v4"))
         assert set(uploads) == {"/verify/v1/bundle"} and stage.proc.returncode is None
     finally:
@@ -1606,7 +1790,7 @@ def _reliable_daemon(tmp_path):
     daemon = Daemon(AgentOptions(url="http://127.0.0.1:9930", home=tmp_path, localhost=True))
     daemon._reliable = True
     uploads = {}
-    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: uploads.__setitem__(path, data)
     return daemon, uploads
 
 
@@ -1681,6 +1865,7 @@ async def test_a_step_sampled_after_its_stage_ended_is_still_handed_over(tmp_pat
 
     daemon.send = send
     await daemon._handle(_fetch("v3", step=3))
+    await _until(lambda: "v3" in _bundle_replies(sent))
     assert _bundle_replies(sent)["v3"].error is None
     assert uploads == {"/verify/v3/bundle": b"step-3"}
 
@@ -1688,7 +1873,9 @@ async def test_a_step_sampled_after_its_stage_ended_is_still_handed_over(tmp_pat
     assert not bundle_path(job_dir, 2).exists()
     assert bundle_path(job_dir, 3).exists()
     await daemon._handle(_fetch("v2", step=2))
+    await _until(lambda: "v2" in _bundle_replies(sent))
     assert _bundle_replies(sent)["v2"].error == "bundle no longer held"
+    assert _bundle_replies(sent)["v2"].error_kind == "not_held"
 
 
 async def test_a_stage_that_has_just_ended_still_answers_from_its_ring(tmp_path):
@@ -1696,25 +1883,34 @@ async def test_a_stage_that_has_just_ended_still_answers_from_its_ring(tmp_path)
 
     daemon, sent = _verify_daemon(tmp_path)
     uploads = {}
-    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: uploads.__setitem__(path, data)
     stage = daemon._stage = _Stage(_assignment(), session=_HeldBundle())
     daemon._release(stage)                                   # its StageFinished went out
     await daemon._handle(_fetch("v1"))
+    await _until(lambda: "v1" in _bundle_replies(sent))
     assert _bundle_replies(sent)["v1"].error is None and uploads == {"/verify/v1/bundle": b"bundle"}
     await daemon._handle(_fetch("v2", job_id="other"))
+    await _until(lambda: "v2" in _bundle_replies(sent))
     assert _bundle_replies(sent)["v2"].error == "bundle no longer held"
 
 
-async def test_a_new_session_drops_what_the_old_one_was_keeping(tmp_path):
+async def test_a_new_session_keeps_what_the_old_one_may_still_be_asked_for(tmp_path, monkeypatch):
+    """Back after the coordinator had dropped us, the bundles the old session had not settled
+    were deleted at once. But the coordinator asks again for a step it sampled before: a Mac
+    back a little late had nothing to hand over and lost the epoch so far. They are kept a
+    while, then let go of (also with a coordinator from before this, which never asks again)."""
+    from slashcompute.agent import daemon as daemon_mod
     from slashcompute.agent.daemon import _Stage
     from slashcompute.agent.worker import bundle_path
     from slashcompute.common.protocol import Welcome
 
-    daemon, _ = _reliable_daemon(tmp_path)
+    monkeypatch.setattr(daemon_mod, "OLD_SESSION_KEEP_S", 0.5)
+    daemon, uploads = _reliable_daemon(tmp_path)
     stage = daemon._stage = _Stage(_assignment(), session=_Settling())
-    await daemon.send(_step(1))
-    left = bundle_path(daemon.opt.paths.job_dir("j", 1), 1)
-    left.write_bytes(b"step-1")
+    job_dir = daemon.opt.paths.job_dir("j", 1)
+    for step in (1, 2):
+        await daemon.send(_step(step))
+        bundle_path(job_dir, step).write_bytes(b"step-%d" % step)
     daemon._release(stage)
 
     class Socket:
@@ -1722,7 +1918,190 @@ async def test_a_new_session_drops_what_the_old_one_was_keeping(tmp_path):
             pass
 
     await daemon._on_welcome(Socket(), Welcome(node_id="x", heartbeat_interval_s=30, session=True))
-    assert not daemon._unsettled and not left.exists()       # that coordinator will never ask
+    assert not daemon._unsettled                             # nothing to settle in this session
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    daemon.send = send
+    await daemon._handle(_fetch("v2", step=2))               # asked again for a step it sampled
+    await _until(lambda: "v2" in _bundle_replies(sent))
+    assert _bundle_replies(sent)["v2"].error is None and uploads == {"/verify/v2/bundle": b"step-2"}
+    assert bundle_path(job_dir, 1).exists()
+    await _until(lambda: not bundle_path(job_dir, 1).exists())   # the old session's time is up
+    assert bundle_path(job_dir, 2).exists()                  # asked for: it stays
+
+
+async def test_a_step_whose_bundle_went_with_its_worker_is_not_reported(tmp_path):
+    """A worker that dies takes the steps in its memory with it. Their reports, waiting for the
+    connection, went out regardless when it came back; the coordinator sampled one, and the Mac
+    lost the epoch so far for it. They are taken back instead: the coordinator never reads them,
+    so it neither pays for those steps nor asks for them. A step left on disk is still reported."""
+    from slashcompute.agent.daemon import _Stage
+    from slashcompute.agent.worker import bundle_path
+    from slashcompute.common.protocol import Welcome, parse_agent_message
+
+    daemon, _ = _reliable_daemon(tmp_path)
+    stage = daemon._stage = _Stage(_assignment(), session=_Settling())
+    for step in (1, 2, 3):
+        await daemon.send(_step(step))                       # cut off: they wait in the outbox
+    bundle_path(daemon.opt.paths.job_dir("j", 1), 2).write_bytes(b"step-2")   # on disk already
+    daemon._release(stage)
+    daemon._sweep_bundles(stage)                             # its worker is gone
+    assert list(daemon._unsettled.values()) == [("j", 1, 2)]
+    replayed = []
+
+    class Socket:
+        async def send(self, raw):
+            replayed.append(parse_agent_message(raw))
+
+    await daemon._on_welcome(Socket(), Welcome(node_id="x", heartbeat_interval_s=30, session=True,
+                                               resumed=True, last_seq=0, reconnect_grace_s=30))
+    assert [m.step for m in replayed] == [2]
+
+
+# A sandboxed worker whose stage is inside one long compute call (it holds the event loop), and
+# that holds the sampled step 3 and the unreported step 5.
+_BUSY_WORKER = """
+import asyncio, time
+from slashcompute.agent import worker
+from slashcompute.common.protocol import StageReady
+
+
+class Ring:
+    def __init__(self, job_dir):
+        self.job_dir = job_dir
+
+    def save_bundle(self, step, path):
+        if step != 3:
+            return False
+        path.write_bytes(b"bundle-3")
+        return True
+
+    def keep_unsettled(self):
+        (self.job_dir / "bundle_5.safetensors").write_bytes(b"unreported-5")
+
+
+async def run_stage(ctx, emit):
+    asg = ctx.assignment
+    ctx.session.compute = Ring(ctx.job_dir)
+    await emit(StageReady(job_id=asg.job_id, epoch=asg.epoch, stage_idx=asg.stage_idx))
+    while True:
+        time.sleep(60)
+        await asyncio.sleep(0)
+
+worker.run_stage = run_stage
+worker._stdio_app()
+"""
+
+
+async def test_a_worker_deep_in_a_compute_call_still_hands_over_a_sampled_step(tmp_path, monkeypatch):
+    """A sandboxed worker answered between two compute calls, which on a big model can take more
+    than a minute: the daemon gave up and told the coordinator the step was no longer held,
+    though the worker had it. The worker answers from a thread of its own now."""
+    import sys
+
+    from slashcompute.agent import daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "BUNDLE_ANSWER_TIMEOUT_S", 3.0)
+    daemon, sent, uploads = _bundle_daemon(
+        tmp_path, monkeypatch, wrap=lambda cmd, *_: [sys.executable, "-c", _BUSY_WORKER, *cmd[3:]])
+    stage = await _started(daemon, _assignment())
+    try:
+        await _until(lambda: stage.ready, 30)
+        await daemon._handle(_fetch("v1"))                   # mid compute call
+        await _until(lambda: "v1" in _bundle_replies(sent), 30)
+        reply = _bundle_replies(sent)["v1"]
+        assert reply.error is None and uploads == {"/verify/v1/bundle": b"bundle-3"}
+        assert stage.proc.returncode is None
+    finally:
+        stage.proc.kill()
+        await daemon._cancel_stage()
+
+
+async def test_a_worker_stopped_in_the_middle_of_a_compute_call_leaves_its_unreported_steps_on_disk(
+        tmp_path, monkeypatch):
+    """A worker in a compute call does not get to its SIGTERM handler before it is killed (5 s
+    on), so the steps in its memory went with it. It is asked to put them on disk first, which
+    its stdin thread does at once."""
+    import sys
+
+    daemon, _, _ = _bundle_daemon(
+        tmp_path, monkeypatch, wrap=lambda cmd, *_: [sys.executable, "-c", _BUSY_WORKER, *cmd[3:]])
+    daemon._unsettled[1] = ("j", 1, 5)                       # its report not acknowledged yet
+    stage = await _started(daemon, _assignment())
+    await _until(lambda: stage.ready, 30)
+    await asyncio.wait_for(daemon._cancel_stage(), 15)
+    assert stage.proc.returncode == -9                       # killed: no handler ran
+    path = daemon.opt.paths.job_dir("j", 1) / "bundle_5.safetensors"
+    assert path.read_bytes() == b"unreported-5"
+
+
+@pytest.mark.parametrize("wait_s", [None, 1.0])
+async def test_a_worker_that_does_not_answer_is_not_said_to_have_let_go_of_the_step(
+        tmp_path, monkeypatch, wait_s):
+    """No answer is not an answer that the step is gone: "bundle no longer held" went out for a
+    worker that had not answered yet. It waits as long as the coordinator says it waits (an
+    older coordinator says nothing: BUNDLE_ANSWER_TIMEOUT_S), then says it had no answer."""
+    from slashcompute.agent import daemon as daemon_mod
+    from slashcompute.common.protocol import VerifyFetch
+
+    monkeypatch.setattr(daemon_mod, "BUNDLE_ANSWER_TIMEOUT_S", 0.5)
+    daemon, sent, uploads = _bundle_daemon(tmp_path, monkeypatch, wrap=False)   # reads nothing
+    stage = await _started(daemon, _assignment())
+    try:
+        await daemon._handle(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3,
+                                         wait_s=wait_s))
+        await _until(lambda: "v1" in _bundle_replies(sent), 10)
+        reply = _bundle_replies(sent)["v1"]
+        assert reply.error == "the stage did not answer in time" and reply.error_kind is None
+        assert not uploads and stage.proc.returncode is None
+    finally:
+        await daemon._cancel_stage()
+
+
+# A sandboxed worker that, like StageCompute.release_ring, leaves an unreported step on disk when
+# its stage ends.
+_RELEASING_WORKER = """
+import asyncio
+from slashcompute.agent import worker
+from slashcompute.common.protocol import StageReady
+
+
+async def run_stage(ctx, emit):
+    asg = ctx.assignment
+    await emit(StageReady(job_id=asg.job_id, epoch=asg.epoch, stage_idx=asg.stage_idx))
+    try:
+        await asyncio.Event().wait()
+    finally:
+        (ctx.job_dir / "bundle_5.safetensors").write_bytes(b"unreported-5")
+
+worker.run_stage = run_stage
+worker._stdio_app()
+"""
+
+
+async def test_stopping_a_sandboxed_worker_leaves_its_unreported_steps_on_disk(tmp_path, monkeypatch):
+    """A stage that is stopped leaves the steps whose reports the coordinator has not
+    acknowledged on disk. In-process it did; a sandboxed worker died of the SIGTERM with them in
+    its memory, so a step sampled from them could no longer be handed over (the agent stops its
+    stage when its reconnect window runs out, which is when such steps are most likely)."""
+    import sys
+
+    from slashcompute.common.protocol import StageFinished
+
+    daemon, sent, _ = _bundle_daemon(
+        tmp_path, monkeypatch,
+        wrap=lambda cmd, *_: [sys.executable, "-c", _RELEASING_WORKER, *cmd[3:]])
+    daemon._unsettled[1] = ("j", 1, 5)                       # its report not acknowledged yet
+    stage = await _started(daemon, _assignment())
+    await _until(lambda: stage.ready, 30)
+    await asyncio.wait_for(daemon._cancel_stage(), 10)
+    assert stage.proc.returncode == 0
+    path = daemon.opt.paths.job_dir("j", 1) / "bundle_5.safetensors"
+    assert path.read_bytes() == b"unreported-5"
+    assert [m.reason for m in sent if isinstance(m, StageFinished)] == ["cancelled"]
 
 
 async def test_stopping_waits_for_the_coordinator_to_ask_for_the_last_step(tmp_path, monkeypatch):
@@ -1753,7 +2132,7 @@ async def test_stopping_waits_for_the_coordinator_to_ask_for_the_last_step(tmp_p
     server, url, _ = await _scripted_coordinator(on_register)
     daemon = Daemon(AgentOptions(url=url, home=tmp_path, localhost=True))
     uploads = {}
-    daemon.opt.http.put_bytes = lambda path, data, params=None: uploads.__setitem__(path, data)
+    daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: uploads.__setitem__(path, data)
     running = asyncio.create_task(daemon.run())
     try:
         await _until(lambda: daemon._reliable and daemon._ws is not None)

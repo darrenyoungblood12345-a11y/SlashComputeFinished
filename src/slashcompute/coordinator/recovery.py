@@ -18,7 +18,7 @@ from sqlmodel import select
 
 from slashcompute.common.protocol import CancelStage, Drain, StageFinished
 from slashcompute.coordinator.db import Node, StageRun, now
-from slashcompute.coordinator.scheduler import JobRuntime
+from slashcompute.coordinator.scheduler import EpochState, JobRuntime
 
 if TYPE_CHECKING:
     from slashcompute.coordinator.core import Coordinator
@@ -69,7 +69,8 @@ class Recovery:
                 log.warning("node %s drain overran grace period", node.node_id[:8])
                 job = core.jobs.get(node.assignment.job_id)
                 if job is not None:
-                    await self.abort_epoch(job, "drain exceeded grace period", count=False)
+                    await self.abort_epoch(job, "drain exceeded grace period", count=False,
+                                           failed=node.node_id)
         self._expire_releases()
         await self._abort_stalled()
 
@@ -141,7 +142,7 @@ class Recovery:
             if job and job.current and not job.current.closed and job.current.epoch == node.assignment.epoch:
                 # A clean drain that already finished doesn't count as a failure.
                 await self.abort_epoch(job, f"node {node_id[:8]} lost: {reason}",
-                                       count=not node.draining)
+                                       count=not node.draining, failed=node_id)
 
     async def on_stage_finished(self, node_id: str, msg: StageFinished) -> None:
         core = self.core
@@ -163,7 +164,7 @@ class Recovery:
             # A contributor stopping their Mac is not the job's fault (as with on_node_lost).
             count = not (msg.reason == "cancelled" and node is not None and node.draining)
             await self.abort_epoch(job, f"stage {msg.stage_idx} {msg.reason}: {msg.detail or ''}",
-                                   count=count, fatal=msg.fatal)
+                                   count=count, fatal=msg.fatal, failed=node_id)
             return
         if len(cur.finished) < len(cur.plans):
             return
@@ -178,13 +179,18 @@ class Recovery:
                      job.id, job.row.last_checkpoint_step)
 
     async def abort_epoch(self, job: JobRuntime, reason: str, count: bool = True,
-                          fatal: bool = False) -> None:
+                          fatal: bool = False, failed: Optional[str] = None) -> None:
+        """End the job's running epoch; it resumes from its last checkpoint. ``failed`` is the
+        node whose own doing ended it (its stage stopped short, it left, its drain overran): see
+        _lost_steps for what that costs it."""
         core = self.core
         cur = job.current
         if cur is None or cur.closed:
             return
         cur.closed = True
         log.warning("job %s epoch %d aborted: %s", job.id, cur.epoch, reason)
+        if failed is not None:
+            self._lost_steps(job, cur, failed)
         for p in cur.plans:
             self._close_stage_run(job.id, cur.epoch, p.stage_idx, "aborted")  # lost nodes' too
             node = core.registry.get(p.node_id)
@@ -211,6 +217,27 @@ class Recovery:
         row.status = "recovering"
         row.error = reason
         core.db.save(row)
+
+    def _lost_steps(self, job: JobRuntime, cur: EpochState, node_id: str) -> float:
+        """``node_id`` ended this epoch itself. The steps it billed after the job's last
+        checkpoint are lost: the next epoch runs them again and bills them again. They go back to
+        the job instead of being paid twice, so ending its own epoch is no way for a node to bill
+        the same steps over and over; what it billed up to the checkpoint is paid as usual. An
+        honest crash loses that work and no more. Where nobody can check the node, it is paid
+        as it always was (VerificationManager.can_check). Returns the FLOPs taken back."""
+        core = self.core
+        if not core.verification.can_check(node_id):
+            return 0.0
+        stages = {p.stage_idx for p in cur.plans if p.node_id == node_id}
+        kept = job.row.last_checkpoint_step
+        lost = sorted((i, s) for i, s in cur.steps_seen if i in stages and s > kept)
+        amount = sum(core.credits.forfeit_step(job.id, cur.epoch, node_id, i, s)
+                     for i, s in lost)
+        if amount:
+            log.warning("job %s epoch %d: node %s ended it with %d step(s) after the checkpoint "
+                        "of step %d; %.3e FLOPs go back to the job, which runs them again",
+                        job.id, cur.epoch, node_id[:8], len(lost), kept, amount)
+        return amount
 
     def _close_stage_run(self, job_id: str, epoch: int, stage_idx: int, reason: str) -> None:
         with self.core.db.session() as s:
