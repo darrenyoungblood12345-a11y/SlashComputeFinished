@@ -96,7 +96,13 @@ A chat sent anyway, from the API or from a window opened before the change, is r
 
 Each row under **Models** has the model's buttons. Anyone can use them on a LAN pool; on a public
 pool only an admin can, and everyone else sees a note saying so. A pool whose coordinator runs an
-older app shows a note instead: update the hosting Mac.
+older app shows a note instead: update the hosting Mac. One whose app predates pool identities has
+every button but **Remove**: it would remove by file name, from whichever pool /compute points at.
+
+The buttons act only on the pool the list came from. While the /compute service on this Mac is not
+answering, the last list stays on screen with its buttons off, and the note under it says why. After
+/compute moves to another pool, the old list goes at once (`Loading this pool's models…`) and the new
+pool's list replaces it.
 
 - **Unload** (while the model is loaded or loading) stops every pipeline of that model across the
   pool. A reply in progress finishes first, and the row says `unloading` meanwhile. It is not
@@ -175,6 +181,10 @@ When a button can't do it, the toast says why:
 | `<model> is <status>: there is nothing to stop serving` | **Stop serving** on a model that was removed, rejected or never read | **Remove** it instead |
 | `Only an admin can manage models and pipelines.` | A public pool, and this account is not its admin | Ask the pool's admin |
 | `Removed <model>. The pool's uploaded copy could not be deleted: <reason>.` | The hosting Mac could not delete its own copy (a locked file, a changed folder permission) | Fix the cause, then **Remove again** on the model's row |
+| `Nothing was changed: that list of models is from another pool, and /compute now points at a different one. Look at the list again.` | /compute moved to another pool after the list was read (from another window, say) | Look at the new pool's list, which loads by itself |
+| `Nothing was changed: <model> on this pool is not the copy the list showed (another one was uploaded since). Look at the list again.` | Another GGUF was uploaded under the same file name | Check the row again, then press the button again |
+| `Nothing was changed: <model> changed since the list was shown (it is <status> now). Look at the list again.` | Someone else removed, stopped or served it meanwhile | Check the row again |
+| `Nothing was uploaded: /compute now points at a different pool than the one on screen. Look at the LLMs tab again.` | An upload started while /compute moved to another pool | Upload again once the tab shows the pool you want |
 
 None of these clears llama.cpp's RPC tensor cache, `~/Library/Caches/llama.cpp/rpc` on each Mac
 that lent layers. It can hold several GB. Delete the folder by hand to get the space back;

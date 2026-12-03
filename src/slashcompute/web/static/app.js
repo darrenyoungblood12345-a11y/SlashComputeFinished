@@ -53,6 +53,7 @@ const state = {
   terms: "",
   llm: {
     net: null,          // /inference/status
+    netFor: "",         // the pool the shell read it from (READ_FROM): acted on only while the app points there
     models: [],         // /v1/models: servable right now
     model: "",
     messages: [],       // {role, content, meta?, error?}
@@ -96,15 +97,21 @@ function timeoutFor(path, opts) {
   return read && POLL_PATHS.some((x) => p === x || p.endsWith(x)) ? API_TIMEOUT_MS : ACTION_TIMEOUT_MS;
 }
 
+// The shell names the pool it read every answer it relays from, as this page knows pools (coordinator_url).
+const READ_FROM = "x-compute-read-from";
+
+// `opts.from`, a list: the answer's READ_FROM is added to it ("" when the shell names no pool).
 async function api(path, opts = {}) {
   const ms = timeoutFor(path, opts);
   const rest = { ...opts };
   delete rest.timeout;   // ours, not fetch's
+  delete rest.from;
   const next = { signal: ms ? timeoutSignal(ms) : undefined, ...rest, credentials: "include", headers: { ...(opts.headers || {}) } };
   if (next.body && !(next.body instanceof FormData) && !next.headers["content-type"]) {
     next.headers["content-type"] = "application/json";
   }
   const r = await fetch(path, next);
+  if (opts.from) opts.from.push((r.headers && r.headers.get(READ_FROM)) || "");
   const text = await r.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
@@ -359,16 +366,21 @@ async function pollOnce() {
     if (seq < state.pollApplied) return;   // a later poll has already answered
     state.pollApplied = seq;
     trackRate(ov);
-    // Another pool now: whatever account the old one knew is not this one's; loadAuth asks afresh.
+    // Another pool now: whatever account the old one knew is not this one's; loadAuth asks afresh. Its
+    // models go too, and off the screen at once, not once the new pool's have loaded: a button left on
+    // the old list would act on a model of that name in the new pool.
     const before = status().coordinator_url;
-    if (before && ov.status && ov.status.coordinator_url !== before) {
+    const moved = !!before && !!ov.status && ov.status.coordinator_url !== before;
+    if (moved) {
       state.user = null;
       state.credits = null;
+      dropLlm();
     }
     state.ov = ov;
     state.stale = null;
     state.seenAt = Date.now();
     applySettings(ov.status, version);
+    if (moved) renderLlm();
     if (ov.status && ov.status.coordinator_up) {
       await loadAuth();
       await watchSignIn();
@@ -397,7 +409,13 @@ function dropPool() {
   state.credits = null;
   state.leaders = null;
   state.leadersAt = 0;
+  dropLlm();
+}
+
+// The pool's models and pipelines: read again from whichever pool the app points at next.
+function dropLlm() {
   state.llm.net = null;
+  state.llm.netFor = "";
   state.llm.models = [];
   state.llm.error = "";
 }
@@ -976,6 +994,48 @@ const canManageModels = () => (state.settings || {}).mode !== "public" || !!(sta
 // The pool's coordinator has Unload, Serve and Remove per model; an older one only stops a pipeline.
 const controls = () => !!(state.llm.net && state.llm.net.model_controls);
 const llmModel = (id) => ((state.llm.net && state.llm.net.models) || []).find((m) => m.id === id) || null;
+// A pool that says who it is checks that a Remove names it and the copy shown. An older one deletes by name
+// alone, so it is never sent one: the list could be another pool's by then.
+const OLDER_POOL_REMOVE = "This pool's coordinator runs an older /compute: update the hosting Mac to remove models here.";
+
+// Why the Models list can't be acted on now ("" when it can). It is what a pool said, and a change may only be
+// asked of the pool the app points at now, from that pool's list. While the service is away the last list
+// stays on screen, but the app may point at another pool by then: nothing is sent until it answers again.
+function catalogLock() {
+  if (!state.ov) return "The /compute service on this Mac is not answering: models can't be changed until it is back.";
+  const l = state.llm;
+  if (l.net && (l.netFor || "") !== (status().coordinator_url || "")) return "This list is from another pool: it reloads in a moment.";
+  return "";
+}
+
+// What a change to a model names back to the pool: the pool, and the model's revision and status as the
+// list shows them. The pool refuses a change whose list is out of date; one that can't match is not sent.
+function seenFor(id) {
+  const lock = catalogLock();
+  const m = llmModel(id);
+  if (lock || !m) {
+    toast(lock || `${id} is not in this pool's list any more.`, "bad");
+    return null;
+  }
+  return { pool: state.llm.net.pool_id, sha256: m.sha256 ?? null, status: m.status };
+}
+
+// A change pressed on the list also says where the list came from (`from`, its netFor, taken as it is
+// pressed): this page's status can be a poll old, and the shell sends the change to that pool or nowhere.
+// Refused as out of date, the list leaves the screen at once; the poll after every action reads it again.
+const LIST_FROM = "x-compute-list-from";
+
+async function postFromList(path, body, from) {
+  try {
+    return await api(path, { method: "POST", body: JSON.stringify(body), headers: { [LIST_FROM]: from } });
+  } catch (e) {
+    if (e.status === 409) {
+      dropLlm();
+      renderLlm();
+    }
+    throw e;
+  }
+}
 const LLM_TAG_TONE = {
   loaded: "ok", loading: "line", unloading: "line", "not served": "warn", removing: "line", removed: "", rejected: "hot",
 };
@@ -987,12 +1047,18 @@ function llmNodeState(st) {
   return `${busy} · ${String(n.transport || "").toLowerCase() || "—"}`;
 }
 
+// The list is labelled with the pool the shell says it read it from, not the one this page's status (a poll
+// old, maybe) names: catalogLock keeps it locked until the two agree. Two reads from two pools (the shell
+// moved between them), or one it names no pool for, make no list: the next poll reads again.
 async function loadLlm() {
   const l = state.llm;
+  const from = [];
   try {
-    const net = await api("/api/coord/inference/status");
-    const models = ((await api("/api/coord/v1/models")) || {}).data || [];
+    const net = await api("/api/coord/inference/status", { from });
+    const models = ((await api("/api/coord/v1/models", { from })) || {}).data || [];
+    if (!from[0] || from[0] !== from[1]) return;
     l.net = net;
+    l.netFor = from[0];
     l.models = models;
     l.error = "";
   } catch (e) {
@@ -1030,9 +1096,10 @@ function llmWhy(st, s, l, unsupported) {
   if (state.busy.has("llm")) return { text: l.starting ? "Starting llama.cpp on this Mac…" : "Stopping serving on this Mac…" };
   if (m.status === "disabled") {
     const text = `${m.id} is not being served: it was stopped for the whole pool.`;
-    return canManageModels()
-      ? { text: `${text} Serve lets the next chat load it again.`, action: { label: "Serve", act: "llm-serving", model: m.id, on: "1" } }
-      : { text: `${text} Ask the pool's admin to serve it again.` };
+    if (!canManageModels()) return { text: `${text} Ask the pool's admin to serve it again.` };
+    const lock = catalogLock();
+    return lock ? { text: `${text} ${lock}` }
+      : { text: `${text} Serve lets the next chat load it again.`, action: { label: "Serve", act: "llm-serving", model: m.id, on: "1" } };
   }
   const me = l.net && n.node_id ? l.net.nodes.find((x) => x.id === n.node_id) : null;
   const lent = me ? Number(me.committed_gb) || 0 : 0;
@@ -1134,7 +1201,8 @@ function renderLlm() {
     $("#l-upbar i").style.width = `${Math.round(up_.pct * 100)}%`;
     setText("#l-file-name", up_.processing ? `${up_.name} · processing on the pool…` : up_.name);
   }
-  $("#l-pick").disabled = !!up_ || !up || unsupported;
+  // An upload replaces a model of that name, on whichever pool the app points at: not while that is unknown.
+  $("#l-pick").disabled = !!up_ || !up || unsupported || !state.ov;
 
   setTag("#l-pipe-tag", pipe ? pipe.state : "None", pipe && pipe.state === "active" ? "ok" : "");
   const stopped = !pipe && (llmModel(l.model) || {}).status === "disabled";
@@ -1152,7 +1220,7 @@ function renderLlm() {
     : `<p class="empty">${!l.model ? "Pick a model to see how it's split."
       : stopped ? `Not served: it was stopped for the whole pool. ${canManageModels() ? "Press Serve to use it again." : "Only the pool's admin can serve it again."}`
       : "Not loaded. Your first message plans a split across the pool and loads it."}</p>`);
-  $$("#l-pipe [data-act]").forEach((b) => { b.disabled = state.busy.has(llmKey(b.dataset.model)); });
+  $$("#l-pipe [data-act]").forEach((b) => { b.disabled = state.busy.has(llmKey(b.dataset.model)) || !!catalogLock(); });
 
   const running = !!st.inference_running;
   const n = st.inference_status || {};
@@ -1179,9 +1247,10 @@ function renderLlm() {
   renderChat();
 }
 
-// One row of the Models list: its tag, its buttons (only for someone who may manage models), the line
-// under its name, and a note per thing worth saying, [text, class]. Pure: a poll's model in, the row out.
-function llmRow(m, manage) {
+// One row of the Models list: its tag, its buttons (only for someone who may manage models; Remove only on
+// a pool that can check what a Remove names), the line under its name, and a note per thing worth saying,
+// [text, class]. Pure: a poll's model in, the row out.
+function llmRow(m, manage, removable = true) {
   const held = m.held_by || [];
   const removed = m.status === "removed";
   const inFlight = held.some((h) => h.removing);
@@ -1206,10 +1275,10 @@ function llmRow(m, manage) {
     }
     if (m.status === "disabled") act("llm-serving", "Serve", "primary", { on: "1" });
     if (!removed) {
-      act("llm-remove", "Remove", "danger", { title: "Unloads it and deletes its copies across the pool. Asks first." });
+      if (removable) act("llm-remove", "Remove", "danger", { title: "Unloads it and deletes its copies across the pool. Asks first." });
     } else if (!inFlight) {
       if (m.restorable) act("llm-serving", "Add back", "ghost", { on: "1", title: "Lists it again, for the Macs that still have it." });
-      if (held.length || stuck) act("llm-remove", "Remove again", "danger");
+      if (removable && (held.length || stuck)) act("llm-remove", "Remove again", "danger");
     }
   }
 
@@ -1224,8 +1293,8 @@ function llmRow(m, manage) {
   if (m.status === "disabled") notes.push(["Stopped for the whole pool: no Mac loads it until Serve is pressed. Its files stay on disk.", "info"]);
   if (m.load === "unloading") notes.push(["Unloading: the reply in progress finishes first.", "info"]);
   if (removed) {
-    const again = manage ? " Press Remove again once it is back." : "";
-    const retry = manage ? " Press Remove again." : "";
+    const again = manage && removable ? " Press Remove again once it is back." : "";
+    const retry = manage && removable ? " Press Remove again." : "";
     // The reason is unknown after the coordinator restarts: it only knows the file is still there.
     if (stuck) {
       notes.push(m.upload_error ? [`The pool's uploaded copy could not be deleted: ${m.upload_error}.${retry}`, ""]
@@ -1282,17 +1351,24 @@ function renderModels() {
   const unsupported = up && status().inference_supported === false;
   const catalog = net ? net.models : [];
   const manage = controls() && canManageModels();
-  const rows = catalog.map((m) => llmRow(m, manage));
+  const removable = !!(net && net.pool_id);
+  const rows = catalog.map((m) => llmRow(m, manage, removable));
+  // A list kept from a pool the app may have left is shown as it was, with its buttons off and why.
+  const lock = manage && catalog.length ? catalogLock() : "";
   setText("#l-count", String(catalog.filter((m) => m.status !== "removed").length));
   const hint = !catalog.length ? ""
     : !controls() ? "This pool's coordinator runs an older /compute: update the hosting Mac to unload, stop or remove models here."
-    : !manage ? "Only the pool's admin can unload, stop or remove models." : "";
-  renderOnce("llm-catalog", [catalog.map((m, i) => [m.id, rows[i].tag, rows[i].tone, rows[i].acts]), up, unsupported, controls(), hint],
+    : !manage ? "Only the pool's admin can unload, stop or remove models."
+    : lock || (removable ? "" : OLDER_POOL_REMOVE);
+  const loading = !net && !state.llm.error;   // dropped (another pool, or refused as out of date) until read again
+  renderOnce("llm-catalog", [catalog.map((m, i) => [m.id, rows[i].tag, rows[i].tone, rows[i].acts]), up, unsupported, controls(), hint, loading],
     $("#l-catalog"), () => (catalog.length ? catalog.map((m, i) => modelCard(m, rows[i])).join("")
       : `<p class="empty">${unsupported ? esc(OUTDATED_COORDINATOR)
-        : up ? "No models yet. Upload a GGUF, or put one in a head's models folder." : "Start or join a pool first."}</p>`)
+        : !up ? "Start or join a pool first." : loading ? "Loading this pool's models…"
+        : "No models yet. Upload a GGUF, or put one in a head's models folder."}</p>`)
       + (hint ? `<p class="hint">${esc(hint)}</p>` : ""));
-  $$("#l-catalog .job").forEach((card, i) => patchModelCard(card, rows[i], !!catalog[i] && state.busy.has(llmKey(catalog[i].id))));
+  $$("#l-catalog .job").forEach((card, i) => patchModelCard(card, rows[i],
+    !!lock || (!!catalog[i] && state.busy.has(llmKey(catalog[i].id)))));
 }
 
 // Unload on the Pipeline card: per model on a pool with model controls, per pipeline on an older one.
@@ -1489,6 +1565,7 @@ function uploadModel(file) {
   if (l.upload) return setMsg("#l-upmsg", `Still sending ${l.upload.name}; one upload at a time.`, "bad");
   if (!/\.gguf$/i.test(file.name)) return setMsg("#l-upmsg", "Pick a .gguf model file.", "bad");
   // Said before a byte goes: a refusal mid-upload reaches the window as a reset connection, not a reason.
+  if (!state.ov) return setMsg("#l-upmsg", "The /compute service on this Mac is not answering: upload once it is back.", "bad");
   if (!status().coordinator_up) return setMsg("#l-upmsg", "Start or join a pool first (Pool tab).", "bad");
   if (status().inference_supported === false) return setMsg("#l-upmsg", OUTDATED_COORDINATOR, "bad");
   if (file.size > MAX_UPLOAD_GIB * GIB) {
@@ -1508,6 +1585,7 @@ function uploadModel(file) {
   xhr.open("POST", `/api/models/upload?name=${encodeURIComponent(file.name)}`);
   xhr.withCredentials = true;
   if (/^[\x20-\x7e]+$/.test(file.name)) xhr.setRequestHeader("x-filename", file.name);
+  xhr.setRequestHeader(LIST_FROM, status().coordinator_url || "");   // it replaces a model of that name there
   xhr.upload.onprogress = (e) => { if (e.lengthComputable && l.upload) { l.upload.pct = e.loaded / e.total; renderLlm(); } };
   // Every byte is sent: the coordinator now reads the GGUF and pushes it to the heads.
   xhr.upload.onload = () => { if (l.upload) { l.upload.pct = 1; l.upload.processing = true; renderLlm(); } };
@@ -1633,17 +1711,23 @@ const actions = {
     state.llm.messages = [];
     renderChat();
   },
-  // The model travels in the body, never the path: the shell's proxy rebuilds decoded paths.
+  // The model travels in the body, never the path: the shell's proxy rebuilds decoded paths. So does the
+  // list it was pressed on (seenFor): the pool refuses a change once that list is out of date.
   "llm-unload": (btn) => {
     const id = btn.dataset.model || "";
     const loading = (llmModel(id) || {}).load === "loading";
+    const pipeline = btn.dataset.pipeline;   // a pipeline's id is its pool's own; a model's name is not
+    if (pipeline && catalogLock()) return toast(catalogLock(), "bad");
+    const seen = pipeline ? null : seenFor(id);
+    if (!pipeline && !seen) return;
+    const from = state.llm.netFor || "";
     return withBusy(llmKey(id), btn, "Unloading…", async () => {
-      if (btn.dataset.pipeline) {
+      if (pipeline) {
         // An older coordinator: stop the one pipeline on the Pipeline card.
-        await post(`/api/coord/inference/pipelines/${encodeURIComponent(btn.dataset.pipeline)}/stop`);
+        await postFromList(`/api/coord/inference/pipelines/${encodeURIComponent(pipeline)}/stop`, {}, from);
         toast("Unloading after the current reply.");
       } else {
-        const r = await post("/api/coord/inference/models/unload", { model: id });
+        const r = await postFromList("/api/coord/inference/models/unload", { model: id, seen }, from);
         toast(!(r && r.pipelines) ? `${id} was not loaded.`
           : `Unloading ${id}. The reply in progress finishes first${loading ? "; a chat waiting for it loads it again" : ""}.`);
       }
@@ -1654,8 +1738,11 @@ const actions = {
     const id = btn.dataset.model || "";
     const on = btn.dataset.on === "1";   // a real boolean: the coordinator refuses anything else
     const back = (llmModel(id) || {}).status === "removed";
+    const seen = seenFor(id);
+    if (!seen) return;
+    const from = state.llm.netFor || "";
     return withBusy(llmKey(id), btn, !on ? "Stopping…" : back ? "Adding…" : "Starting…", async () => {
-      await post("/api/coord/inference/models/serving", { model: id, on });
+      await postFromList("/api/coord/inference/models/serving", { model: id, on, seen }, from);
       toast(!on ? `Stopped serving ${id} on every Mac. The reply in progress finishes first; its files stay on disk.`
         : back ? `Added ${id} back. Macs that still have it can serve it.`
         : `Serving ${id} again. The next chat loads it.`);
@@ -1665,9 +1752,17 @@ const actions = {
   "llm-remove": (btn) => {
     const id = btn.dataset.model || "";
     if (state.busy.has(llmKey(id))) return;
-    if (!window.confirm(removeQuestion(llmModel(id) || { id }))) return;
+    const seen = seenFor(id);
+    if (!seen) return;
+    if (!seen.pool) return toast(OLDER_POOL_REMOVE, "bad");   // it would delete by name alone
+    // The Remove goes out as asked: this pool, this copy, and whether other copies go to the Trash, to the
+    // address the list came from (taken now: the page may learn of another pool while the question is up).
+    const from = state.llm.netFor || "";
+    const publicPool = (state.settings || {}).mode === "public";
+    if (!window.confirm(removeQuestion(llmModel(id), publicPool))) return;
     return withBusy(llmKey(id), btn, "Removing…", async () => {
-      const r = { model: id, ...(await post("/api/coord/inference/models/remove", { model: id })) };
+      const body = { model: id, seen, trash: !publicPool };
+      const r = { model: id, ...(await postFromList("/api/coord/inference/models/remove", body, from)) };
       toast(removedNote(r), r.upload_error ? "bad" : "ok");
       await loadLlm();
     });
