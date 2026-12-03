@@ -71,6 +71,29 @@ def safe_dataset_source(raw: str, *, max_bytes: int = MAX_DATASET_BYTES) -> Path
     return resolved
 
 
+def _suspect_checkpoints(rows: list[Checkpoint], epoch: int, step: int) -> set[int]:
+    """The ids of the checkpoints resting on what ``epoch`` computed at ``step``: that epoch's
+    own from ``step`` on, and those of every epoch that resumed from one of them. One with no
+    epoch on record (from before checkpoints had one) may rest on anything, so it is suspect
+    from ``step`` on, as every checkpoint was then."""
+    known, suspect = {c.id for c in rows}, set()
+    for c in sorted(rows, key=lambda c: (c.step, c.id)):    # what it is built on comes first
+        if c.step >= step and (c.epoch is None or c.epoch == epoch or _rests_on(
+                c.parent_id, c.parent_step or 0, step, known, suspect)):
+            suspect.add(c.id)
+    return suspect
+
+
+def _rests_on(resume_id: Optional[int], resume_step: int, step: int, known: set[int],
+              suspect: set[int]) -> bool:
+    """Does an epoch that resumed from checkpoint ``resume_id`` (of ``resume_step``) rest on the
+    rejected ``step``? Not if it resumed from before that step. Otherwise it does, unless that
+    checkpoint is on record and not suspect."""
+    if resume_step < step:
+        return False
+    return resume_id is None or resume_id not in known or resume_id in suspect
+
+
 class Coordinator:
     def __init__(self, cfg: EngineConfig) -> None:
         self.cfg = cfg
@@ -271,46 +294,91 @@ class Coordinator:
                                          stage_idx, data, len(cur.plans), fresh)
             if merged is not None and step > job.row.last_checkpoint_step:
                 job.row.last_checkpoint_step = step
-                self.db.save(job.row)
-                self.db.add(Checkpoint(job_id=job_id, step=step, path=str(merged)))
+                # With what it is built on, and in one write with the job's resume point, which
+                # so always names a checkpoint on record.
+                self.db.save_all(job.row, Checkpoint(
+                    job_id=job_id, step=step, path=str(merged), epoch=epoch,
+                    parent_id=cur.resume_id, parent_step=cur.resume_step))
 
-    async def distrust_from(self, job: JobRuntime, step: int, reason: str) -> None:
-        """A check rejected what a node computed at ``step``, so everything trained from that
-        step on rests on it, the checkpoints included. Drop those and go back to the newest one
-        from before it (or to the start): the next epoch must not inherit the rejected adapter.
-        An epoch already running from such a checkpoint is restarted. A job that had finished is
-        not reopened; its record says what its adapter contains."""
+    def checkpoint_on_record(self, job_id: str, step: int) -> Optional[int]:
+        """The id of the checkpoint recorded for ``step``: what an epoch resuming from that step
+        is built on. None for step 0, or for a step with no record (a database from before the
+        job's resume point and its record were written together)."""
+        if step <= 0:
+            return None
+        with self.db.session() as s:
+            return s.exec(select(Checkpoint.id).where(
+                Checkpoint.job_id == job_id, Checkpoint.step == step,
+            ).order_by(Checkpoint.id.desc())).first()
+
+    async def distrust_from(self, job: JobRuntime, epoch: int, step: int, reason: str) -> None:
+        """A check rejected what ``epoch`` computed at ``step``, so every checkpoint resting on
+        it is suspect: that epoch's own from ``step`` on, and those of any epoch that resumed
+        from one of them. Drop those and go back to the newest checkpoint left (or to the start):
+        the next epoch must not inherit the rejected adapter. A retry that resumed from before
+        ``step`` and trained it again keeps its checkpoints and runs on. An epoch running from a
+        dropped checkpoint (or ``epoch`` itself, if still running) is restarted. A job that had
+        finished is not reopened; its record says so if its adapter rests on the rejected step.
+
+        It works from the database and the job's record alone, so it can be applied again after
+        a restart: with the same arguments it drops nothing more, and it removes what files an
+        interrupted call left behind."""
         row = job.row
         async with self.checkpoint_lock(job.id):     # after any merge or export under way
+            with self.db.session() as s:
+                rows = s.exec(select(Checkpoint).where(Checkpoint.job_id == job.id)).all()
+            suspect = _suspect_checkpoints(rows, epoch, step)
             if row.status in TERMINAL:
-                if row.status == "completed" and row.last_checkpoint_step >= step:
+                # Its adapter was made from the checkpoint of the last step. With no record of
+                # that one, it is taken to hold the rejected step, as it always was.
+                final = max((c for c in rows if c.step == job.spec.steps), key=lambda c: c.id,
+                            default=None)
+                holds_it = (final.id in suspect) if final else row.last_checkpoint_step >= step
+                if row.status == "completed" and holds_it:
                     row.error = (f"{reason}: the adapter includes training from step {step} on "
                                  "that was not redone")
                     self.db.save(row)
                 return
-            with self.db.session() as s:
-                rows = s.exec(select(Checkpoint).where(Checkpoint.job_id == job.id)).all()
-                keep = max((c.step for c in rows if c.step < step), default=0)
-                dropped = sorted({c.step for c in rows if c.step >= step})
-                for c in rows:
-                    if c.step >= step:
+            dropped = [c for c in rows if c.id in suspect]
+            kept = [c for c in rows if c.id not in suspect]
+            old = row.last_checkpoint_step
+            # The newest checkpoint left. A resume point with no record (a database from before
+            # they had one) is kept if it comes before the rejected step.
+            back = old if old < step else max((c.step for c in kept if c.step <= old), default=0)
+            if dropped or back != old:
+                if back != old:
+                    row.last_checkpoint_step, row.progress_step = back, min(row.progress_step, back)
+                with self.db.session() as s:     # one write: the job never names a dropped one
+                    for c in dropped:
                         s.delete(c)
-                s.commit()
-            if dropped or row.last_checkpoint_step >= step:
-                for old in dropped:
-                    self.checkpoints.merged_path(job.id, old).unlink(missing_ok=True)
-                row.last_checkpoint_step = min(row.last_checkpoint_step, keep)
-                row.progress_step = min(row.progress_step, keep)
-                self.db.save(row)
+                    s.merge(row)
+                    s.commit()
                 log.warning("job %s goes back to step %d: %s (dropped checkpoint(s) at step %s)",
-                            job.id, keep, reason, ", ".join(map(str, dropped)) or "none")
+                            job.id, back, reason,
+                            ", ".join(str(c.step) for c in dropped) or "none")
+            else:
+                log.info("job %s keeps its checkpoints: none rests on step %d of epoch %d",
+                         job.id, step, epoch)
+            # Files keyed by step alone: no checkpoint left is after ``back``, and a file there is
+            # a dropped one's (left by a call interrupted after its write, too). A later epoch
+            # writes its own file of such a step anew.
+            stale = {c.step for c in dropped}
+            stale.update(n for n in self.checkpoints.merged_steps(job.id) if n > back)
+            for n in stale - {c.step for c in kept}:
+                self.checkpoints.merged_path(job.id, n).unlink(missing_ok=True)
             cur = job.current
-            if cur is not None and not cur.closed and cur.resume_step >= step:
+            if cur is None or cur.closed:
+                return
+            if cur.epoch == epoch:
+                why = reason
+            elif _rests_on(cur.resume_id, cur.resume_step, step, {c.id for c in rows}, suspect):
                 # It started from one of those checkpoints (replays often run after the next
                 # epoch has begun). Its uploads are refused from here on: see on_checkpoint_upload.
-                await self.recovery.abort_epoch(
-                    job, f"{reason}: it resumed from step {cur.resume_step}, after the rejected "
-                         f"step {step}", count=False)
+                why = (f"{reason}: it resumed from step {cur.resume_step}, which rests on the "
+                       f"rejected step {step}")
+            else:
+                return
+            await self.recovery.abort_epoch(job, why, count=False)
 
     # ------------------------------------------------------------ agent sessions
 

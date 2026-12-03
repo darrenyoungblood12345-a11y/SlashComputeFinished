@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import secrets
+import sqlite3
+from contextlib import closing
 
 import mlx.core as mx
 import pytest
@@ -21,7 +23,7 @@ from slashcompute.common.config import EngineConfig
 from slashcompute.community.credits import POT_ID, InsufficientCredits
 from slashcompute.coordinator.core import Coordinator
 from slashcompute.coordinator.db import (
-    Checkpoint, EarningHold, JobAccount, StageRun, User, Verification, now,
+    Checkpoint, EarningHold, Job, JobAccount, StageRun, User, Verification, now,
 )
 from slashcompute.coordinator.partitioner import StagePlan
 from slashcompute.coordinator.scheduler import EpochState
@@ -84,12 +86,12 @@ class Pool:
         # What an honest stage reports for a step whose rows are SEQ long.
         self.cost = stage_step_flops(self.job.profile, 0, layers, 2 * SEQ, SEQ, True)
 
-    async def join(self, node_id, token):
+    async def join(self, node_id, token, mem=8 << 30):
         async def send(msg):
             self.sent.setdefault(node_id, []).append(msg)
 
         await self.core.on_register(P.Register(
-            node_id=node_id, name=node_id, device=_device(), data_host="127.0.0.1",
+            node_id=node_id, name=node_id, device=_device(mem), data_host="127.0.0.1",
             data_port=9700, gpu_percent=50, session_token=token), send)
         self.core.registry.get(node_id).canary_passed = True
         return self.core.registry.get(node_id)
@@ -711,21 +713,66 @@ def test_a_hold_pays_or_returns_each_step_once_in_any_order(core):
 
 
 def _checkpoint(pool, step):
-    """A merged checkpoint on record and on disk, as an upload of ``step`` leaves it."""
+    """A merged checkpoint on record and on disk, as an upload of ``step`` in the epoch now
+    running leaves it."""
     core, job = pool.core, pool.job
+    cur = job.current
     path = core.checkpoints.merged_path(job.id, step)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"adapter")
-    core.db.add(Checkpoint(job_id=job.id, step=step, path=str(path)))
+    core.db.add(Checkpoint(job_id=job.id, step=step, path=str(path), epoch=cur.epoch,
+                           parent_id=cur.resume_id, parent_step=cur.resume_step))
     job.row.last_checkpoint_step = job.row.progress_step = step
     core.db.save(job.row)
     return path
 
 
-def _checkpoint_steps(pool):
+def _checkpoint_rows(pool) -> dict[int, Checkpoint]:
     with pool.core.db.session() as s:
-        return sorted(c.step for c in s.exec(
-            select(Checkpoint).where(Checkpoint.job_id == pool.job.id)).all())
+        return {c.step: c for c in s.exec(
+            select(Checkpoint).where(Checkpoint.job_id == pool.job.id)).all()}
+
+
+def _checkpoint_steps(pool):
+    return sorted(_checkpoint_rows(pool))
+
+
+@pytest.fixture
+def plain_merge(monkeypatch):
+    """A merged checkpoint is its stages' uploads joined, so whose file it is can be read back."""
+    monkeypatch.setattr("slashcompute.coordinator.checkpoints.merge_checkpoints",
+                        lambda parts, out: out.write_bytes(b"".join(p.read_bytes() for p in parts)))
+
+
+async def _upload(pool, step) -> bytes:
+    """The epoch now running uploads its checkpoint of ``step``. Returns what the file holds."""
+    job = pool.job
+    data = f"epoch {job.current.epoch} step {step}".encode()
+    await pool.core.on_checkpoint_upload(job.id, job.current.epoch, 0, step, data)
+    return data
+
+
+async def _retry(pool) -> P.StageAssignment:
+    """The epoch running stops early, and the scheduler starts the next one from the job's
+    newest checkpoint on a third Mac. Returns that Mac's assignment."""
+    core, job = pool.core, pool.job
+    cur = job.current
+    if cur is not None and not cur.closed:
+        cur.closed = True
+        core.recovery._close_stage_run(job.id, cur.epoch, 0, "aborted")
+    job.row.status = "recovering"
+    await pool.join("third", pool.host_token, mem=16 << 30)    # the roomiest Mac: the plan picks it
+    assert await core.scheduler.try_start(job)
+    return pool.sent["third"][-1]
+
+
+def _restart(pool, tmp_path) -> Coordinator:
+    """The coordinator starts again on the same pool data; the pool's helpers now drive it."""
+    again = Coordinator(_config(tmp_path))
+    profile = pool.job.profile
+    pool.core, pool.job = again, again.jobs[pool.job.id]
+    pool.job.profile = profile
+    return again
 
 
 async def test_a_failed_check_takes_the_job_back_before_the_rejected_step(pool):
@@ -821,3 +868,189 @@ async def test_a_finished_job_is_not_reopened_but_says_what_its_adapter_holds(po
     await pool.replay(vid, 7, agrees=False)
     assert job.row.status == "completed" and job.row.last_checkpoint_step == 20
     assert "step 7" in job.row.error and "failed verification" in job.row.error
+
+
+# ------------------------------------------------------------ what each checkpoint is built on
+
+
+async def test_a_late_rejection_keeps_the_checkpoints_of_a_retry_that_trained_the_step_again(
+        pool, tmp_path, plain_merge):
+    """Scan finding late-replay-drops-independent-checkpoints-3f90: a replay from an old epoch
+    was rejected only after a retry, resumed from a checkpoint before the rejected step, had
+    trained that step again and checkpointed past it. Its checkpoints were dropped anyway, so the
+    retry's next interruption lost all it had done."""
+    core, job = pool.core, pool.job
+    for step in range(1, 8):
+        await pool.step(step)
+    await _upload(pool, 5)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    retry = await _retry(pool)                  # epoch 1 stopped before it checkpointed step 7
+    assert (retry.epoch, retry.resume_step) == (2, 5)
+    made = {step: await _upload(pool, step) for step in (10, 15)}
+
+    await pool.replay(vid, 7, agrees=False)
+    assert pool.status(vid) == "failed"
+    assert job.current.epoch == 2 and not job.current.closed   # the retry runs on
+    assert job.row.last_checkpoint_step == 15
+    assert _checkpoint_steps(pool) == [5, 10, 15]
+    for step, data in made.items():
+        assert core.checkpoints.merged_path(job.id, step).read_bytes() == data
+    rows = _checkpoint_rows(pool)
+    assert (rows[5].epoch, rows[5].parent_id, rows[5].parent_step) == (1, None, 0)
+    assert (rows[10].epoch, rows[10].parent_id, rows[10].parent_step) == (2, rows[5].id, 5)
+
+    again = _restart(pool, tmp_path)            # and the next epoch still starts from them
+    assert again.db.get(Job, job.id).last_checkpoint_step == 15
+    resumed = await _retry(pool)
+    assert (resumed.resume_step, resumed.checkpoint_url) == (15, f"/jobs/{job.id}/checkpoints/15")
+    assert pool.job.current.resume_id == rows[15].id
+    assert again.checkpoints.merged_path(job.id, 15).read_bytes() == made[15]
+
+
+async def test_a_retry_that_resumed_from_a_rejected_checkpoint_is_still_taken_back(
+        pool, plain_merge):
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    first = await _upload(pool, 5)
+    await _upload(pool, 10)                     # it holds the step about to be rejected
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    assert (await _retry(pool)).resume_step == 10
+    await _upload(pool, 15)
+    recoveries = job.row.recoveries
+
+    await pool.replay(vid, 7, agrees=False)
+    assert job.current.epoch == 2 and job.current.closed and job.row.status == "recovering"
+    assert job.row.recoveries == recoveries     # not the retry's fault
+    assert (job.row.last_checkpoint_step, job.row.progress_step) == (5, 5)
+    assert _checkpoint_steps(pool) == [5]
+    assert core.checkpoints.merged_path(job.id, 5).read_bytes() == first
+    assert not any(core.checkpoints.merged_path(job.id, s).exists() for s in (10, 15))
+
+
+@pytest.mark.parametrize("built_on_it", [True, False], ids=["retry-built-on-it", "retry-redid-it"])
+async def test_after_a_restart_a_late_rejection_still_tells_the_retries_apart(
+        pool, tmp_path, plain_merge, built_on_it):
+    """No epoch survives a restart, but what each checkpoint was built on does."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11 if built_on_it else 8):
+        await pool.step(step)
+    await _upload(pool, 5)
+    if built_on_it:
+        await _upload(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    await _retry(pool)
+    made = {step: await _upload(pool, step) for step in (15, 20)}
+
+    again = _restart(pool, tmp_path)
+    await pool.join("checker", pool.other_token)
+    await pool.replay(vid, 7, agrees=False)
+    kept = [5] if built_on_it else [5, 15, 20]
+    assert _checkpoint_steps(pool) == kept
+    assert pool.job.row.last_checkpoint_step == kept[-1]
+    assert again.db.get(Job, job.id).last_checkpoint_step == kept[-1]
+    for step, data in made.items():
+        path = again.checkpoints.merged_path(job.id, step)
+        assert path.read_bytes() == data if step in kept else not path.exists()
+
+
+@pytest.mark.parametrize("built_on_it", [True, False], ids=["adapter-built-on-it", "adapter-redid-it"])
+async def test_a_finished_job_says_its_adapter_holds_rejected_training_only_when_it_does(
+        pool, plain_merge, built_on_it):
+    core, job = pool.core, pool.job
+    for step in range(1, 11 if built_on_it else 8):
+        await pool.step(step)
+    await _upload(pool, 5)
+    if built_on_it:
+        await _upload(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    await _retry(pool)
+    await _upload(pool, 20)                     # the last step: the adapter is made from it
+    job.current.closed = True
+    job.row.status = "completed"
+    core.db.save(job.row)
+
+    await pool.replay(vid, 7, agrees=False)
+    assert job.row.status == "completed" and job.row.last_checkpoint_step == 20
+    assert _checkpoint_steps(pool) == ([5, 10, 20] if built_on_it else [5, 20])  # not reopened
+    if built_on_it:
+        assert "step 7" in job.row.error and "failed verification" in job.row.error
+    else:
+        assert job.row.error is None            # step 7 was trained again: nothing to own up to
+
+
+async def test_rejecting_an_epoch_again_leaves_the_retry_that_redid_its_steps_alone(
+        pool, tmp_path, plain_merge):
+    """The retry checkpointed a step the rejected epoch also had a checkpoint of, so the file of
+    that step is the retry's now. Rejecting the old epoch again (another of its sampled steps
+    failing, or the same rejection applied once more after a restart) must not take it."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    await _upload(pool, 5)
+    await _upload(pool, 10)
+    first, second = await pool.sample(7), await pool.sample(9)
+    await pool.hand_over(first, 7)
+    await pool.hand_over(second, 9)
+    await pool.replay(first, 7, agrees=False)
+    assert _checkpoint_steps(pool) == [5] and not core.checkpoints.merged_path(job.id, 10).exists()
+    assert (await _retry(pool)).resume_step == 5
+    redone = await _upload(pool, 10)
+
+    await pool.replay(second, 9, agrees=False)  # the node's first rejected step is still 7
+    assert job.current.epoch == 2 and not job.current.closed
+    assert job.row.last_checkpoint_step == 10 and _checkpoint_steps(pool) == [5, 10]
+    assert core.checkpoints.merged_path(job.id, 10).read_bytes() == redone
+
+    again = _restart(pool, tmp_path)
+    await again.distrust_from(pool.job, 1, 7, "applied again after a restart")
+    assert pool.job.row.last_checkpoint_step == 10 and _checkpoint_steps(pool) == [5, 10]
+    assert again.checkpoints.merged_path(job.id, 10).read_bytes() == redone
+
+
+@pytest.mark.parametrize("rejected", [7, 12])
+async def test_checkpoints_from_before_the_upgrade_are_distrusted_from_the_rejected_step_on(
+        tmp_path, tiny_model, tiny_dataset, plain_merge, rejected):
+    """A pool's database from before checkpoints recorded what they were built on. Those may
+    rest on anything, so they go from the rejected step on, as they always did; a checkpoint
+    a new epoch built on one of them goes or stays with it."""
+    cfg = _config(tmp_path)
+    cfg.coordinator_dir.mkdir(parents=True)
+    db_path = cfg.coordinator_dir / "coordinator.db"
+    with closing(sqlite3.connect(db_path)) as conn:             # the table as it was
+        conn.execute("CREATE TABLE checkpoints (id INTEGER NOT NULL PRIMARY KEY, job_id VARCHAR "
+                     "NOT NULL, step INTEGER NOT NULL, path VARCHAR NOT NULL, created_at FLOAT "
+                     "NOT NULL)")
+    pool = Pool(Coordinator(cfg), tiny_model, tiny_dataset)
+    await pool.join("worker", pool.host_token)
+    await pool.join("checker", pool.other_token)
+    core, job = pool.core, pool.job
+    for step in range(1, rejected + 1):
+        await pool.step(step)
+    with closing(sqlite3.connect(db_path)) as conn:             # written by the old coordinator
+        for step in (5, 10):
+            path = core.checkpoints.merged_path(job.id, step)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old")
+            conn.execute("INSERT INTO checkpoints (job_id, step, path, created_at) "
+                         "VALUES (?, ?, ?, ?)", (job.id, step, str(path), now()))
+        conn.commit()
+    job.row.last_checkpoint_step = 10
+    core.db.save(job.row)
+    vid = await pool.sample(rejected)
+    await pool.hand_over(vid, rejected)
+    assert (await _retry(pool)).resume_step == 10
+    await _upload(pool, 15)
+
+    await pool.replay(vid, rejected, agrees=False)
+    if rejected == 7:                           # the old checkpoint of step 10 goes, as before
+        assert _checkpoint_steps(pool) == [5] and job.current.closed
+        assert job.row.last_checkpoint_step == 5
+    else:                                       # step 10 came before step 12: it stays
+        assert _checkpoint_steps(pool) == [5, 10, 15] and not job.current.closed
+        assert job.row.last_checkpoint_step == 15
+        assert _checkpoint_rows(pool)[10].epoch is None             # nothing was made up for it

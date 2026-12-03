@@ -117,6 +117,13 @@ class Checkpoint(SQLModel, table=True):
     step: int
     path: str
     created_at: float = Field(default_factory=now)
+    # What it is built on, so that a rejected step takes back only the checkpoints resting on
+    # it: the epoch whose stages uploaded it, and the checkpoint that epoch resumed from (its id,
+    # None from step 0 or when that step had no record, and its step). All three are None on
+    # checkpoints recorded before this was kept.
+    epoch: Optional[int] = None
+    parent_id: Optional[int] = None
+    parent_step: Optional[int] = None
 
 
 class User(SQLModel, table=True):
@@ -259,6 +266,13 @@ class Database:
             # replay-refunds-already-forfeited-step-e8c2: an open hold from before held_steps
             # is one total; give it its steps.
             self._split_open_holds(conn)
+            # late-replay-drops-independent-checkpoints-3f90: what each checkpoint is built on.
+            # Older rows keep NULL there and are distrusted from a rejected step on, as before.
+            ckpt_cols = {row[1] for row in
+                         conn.exec_driver_sql("PRAGMA table_info(checkpoints)").fetchall()}
+            for col in ("epoch", "parent_id", "parent_step"):
+                if col not in ckpt_cols:
+                    conn.exec_driver_sql(f"ALTER TABLE checkpoints ADD COLUMN {col} INTEGER")
             conn.commit()
 
     @staticmethod

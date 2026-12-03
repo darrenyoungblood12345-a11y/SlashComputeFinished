@@ -227,7 +227,7 @@ class VerificationManager:
         if distrust:
             suspect = [r.step for r in self._replays(v.job_id, v.epoch, v.target_node_id)
                        if r.status in ("failed", "refused") and r.step is not None]
-            await core.distrust_from(job, min(suspect, default=v.step), why)
+            await core.distrust_from(job, v.epoch, min(suspect, default=v.step), why)
 
     def settle_holds(self) -> int:
         """Pay every hold whose epoch has ended with no replay of it still open. Returns how

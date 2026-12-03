@@ -44,6 +44,9 @@ class EpochState:
     epoch: int
     plans: list[StagePlan]
     resume_step: int = 0  # the checkpoint it started from: its stages run the steps after it
+    # That checkpoint's record (None from step 0, or for a step with none): what the
+    # checkpoints this epoch records are built on.
+    resume_id: Optional[int] = None
     started: float = field(default_factory=time.monotonic)
     last_progress: float = field(default_factory=time.monotonic)  # last StageReady / StepMetrics
     ready: set[int] = field(default_factory=set)
@@ -164,6 +167,7 @@ class Scheduler:
         # Build everything before changing anything.
         row = job.row
         epoch, resume = row.epoch + 1, row.last_checkpoint_step
+        resume_id = core.checkpoint_on_record(job.id, resume)
         try:
             msgs = self._assignments(job, plans, epoch, resume)
         except LookupError as e:
@@ -182,7 +186,8 @@ class Scheduler:
             log.exception("job %s: could not start epoch %d", job.id, epoch)
             return False
 
-        cur = job.current = EpochState(epoch=epoch, plans=plans, resume_step=resume)
+        cur = job.current = EpochState(epoch=epoch, plans=plans, resume_step=resume,
+                                       resume_id=resume_id)
         for p in plans:
             core.registry.get(p.node_id).assignment = Assignment(job.id, epoch, p.stage_idx)
         log.info("job %s epoch %d: %d stage(s) %s resume_step=%d", job.id, epoch, len(plans),
