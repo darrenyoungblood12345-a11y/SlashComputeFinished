@@ -126,6 +126,20 @@ class Checkpoint(SQLModel, table=True):
     parent_step: Optional[int] = None
 
 
+class Rewind(SQLModel, table=True):
+    """A job that must go back before a step a check rejected (Coordinator.distrust_from),
+    written with the verdict that rejected it and removed once that has been applied. One still
+    here was cut short by a stop, and is applied again before any epoch of the job starts."""
+
+    __tablename__ = "rewinds"
+    verify_id: str = Field(primary_key=True)    # the verdict
+    job_id: str = Field(index=True)
+    epoch: int
+    step: int
+    reason: str
+    created_at: float = Field(default_factory=now)
+
+
 class User(SQLModel, table=True):
     __tablename__ = "users"
     id: str = Field(primary_key=True)

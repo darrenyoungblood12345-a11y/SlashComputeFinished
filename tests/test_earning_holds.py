@@ -19,11 +19,13 @@ from contextlib import closing
 import httpx
 import mlx.core as mx
 import pytest
+from fastapi.testclient import TestClient
 from sqlmodel import select
 
 from slashcompute.common import protocol as P
 from slashcompute.common.config import EngineConfig
 from slashcompute.community.credits import POT_ID, InsufficientCredits
+from slashcompute.coordinator.app import create_app
 from slashcompute.coordinator.core import Coordinator
 from slashcompute.coordinator.db import (
     Checkpoint, EarningHold, Job, JobAccount, StageRun, User, Verification, now,
@@ -1243,6 +1245,8 @@ async def test_checkpoints_from_before_the_upgrade_are_distrusted_from_the_rejec
         assert _checkpoint_steps(pool) == [5, 10, 15] and not job.current.closed
         assert job.row.last_checkpoint_step == 15
         assert _checkpoint_rows(pool)[10].epoch is None             # nothing was made up for it
+
+
 # --------------------------------------------------------------------------- replays after a restart
 
 
@@ -1433,3 +1437,338 @@ async def test_a_step_billed_above_its_cost_is_still_caught_after_a_restart(pool
     assert pool.hold().status == "forfeited"
     assert again.credits.lifetime_earned(pool.host.id) == 0.0
     assert pool.book() == pytest.approx(before)
+
+
+# ------------------------------------------------------------ a rewind cut short by a stop
+# Scan finding recovery-reuses-rejected-checkpoint-c8b0: a failed check is written with what it
+# costs, but the job went back before the rejected step only afterwards. A coordinator that
+# stopped in between came back with nothing to say the job had to go back, and resumed it from
+# the checkpoint built on the rejected step.
+
+
+def _stop_now(*args, **kwargs):
+    raise RuntimeError("the coordinator stopped here")
+
+
+async def _stop(*args, **kwargs):
+    _stop_now()
+
+
+def _rewinds_owed(core) -> list[tuple]:
+    """The rewinds on record that are still to be seen through, as (job, epoch, step)."""
+    with core.db.engine.connect() as conn:
+        return conn.exec_driver_sql(
+            "SELECT job_id, epoch, step FROM rewinds ORDER BY created_at").all()
+
+
+async def _schedule(pool):
+    """A Mac joins (after a restart, say) and the scheduler runs once. Returns the assignment it
+    sent, or None if it started nothing."""
+    core = pool.core
+    if core.registry.get("third") is None:
+        await pool.join("third", pool.host_token, mem=16 << 30)
+    sent = len(pool.sent["third"])
+    await core.scheduler.tick()
+    new = [m for m in pool.sent["third"][sent:] if isinstance(m, P.StageAssignment)]
+    return new[-1] if new else None
+
+
+async def _until(done, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        await asyncio.sleep(0.005)
+
+
+async def _disagree(pool):
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    await pool.replay(vid, 7, agrees=False)
+
+
+async def _misreport(pool):
+    vid = await pool.sample(7)
+    mx.save_safetensors(str(pool.core.verification.bundle_path(vid)), pool.tensors(8))
+    await pool.core.verification.on_bundle_ready("worker", P.VerifyBundleReady(
+        verify_id=vid, job_id=pool.job.id, stage_idx=0, step=7, path="bundle"))
+
+
+async def _keep_back_twice(pool):
+    first, second = await pool.sample(7), await pool.sample(9)
+    await pool.hand_over(first, 7, error="bundle no longer held")
+    await pool.hand_over(second, 9, error="bundle no longer held")
+
+
+@pytest.mark.parametrize("caught", [_disagree, _misreport, _keep_back_twice],
+                         ids=["replay-disagreed", "bundle-not-committed", "kept-back-twice"])
+async def test_a_stop_between_a_failed_check_and_its_rewind_still_takes_the_job_back(
+        pool, tmp_path, monkeypatch, caught):
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    early, late = _checkpoint(pool, 5), _checkpoint(pool, 10)
+    before = pool.book()
+    monkeypatch.setattr(core.verification, "_caught", _stop)
+    with pytest.raises(RuntimeError):
+        await caught(pool)
+    assert core.db.get(Job, job.id).last_checkpoint_step == 10   # nothing went back before the stop
+
+    again = _restart(pool, tmp_path)
+    assignment = await _schedule(pool)
+    assert (assignment.resume_step, assignment.checkpoint_url) == (5, f"/jobs/{job.id}/checkpoints/5")
+    assert _checkpoint_steps(pool) == [5] and early.exists() and not late.exists()
+    assert again.db.get(Job, job.id).last_checkpoint_step == 5
+    assert _rewinds_owed(again) == []
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_stop_after_a_check_that_only_overbilled_does_not_take_the_job_back(
+        pool, tmp_path, monkeypatch):
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step, flops=core._max_step_flops(job, job.current, 0) if step == 7 else None)
+    _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    monkeypatch.setattr(core.verification, "_caught", _stop)
+    with pytest.raises(RuntimeError):
+        await pool.replay(vid, 7, agrees=True)
+    assert pool.status(vid) == "failed"
+
+    again = _restart(pool, tmp_path)
+    assert (await _schedule(pool)).resume_step == 10       # the step was computed right
+    assert _checkpoint_steps(pool) == [5, 10] and _rewinds_owed(again) == []
+
+
+async def test_a_stop_while_a_failed_check_is_written_leaves_neither_it_nor_its_rewind(
+        pool, tmp_path, monkeypatch):
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    forfeit = core.credits.forfeit_hold
+
+    def stop_before_commit(*args, also, **kwargs):
+        def write_then_stop(s):
+            also(s)
+            s.flush()                                   # all of it written, nothing committed
+            raise RuntimeError("the coordinator stopped here")
+        return forfeit(*args, also=write_then_stop, **kwargs)
+
+    monkeypatch.setattr(core.credits, "forfeit_hold", stop_before_commit)
+    with pytest.raises(RuntimeError):
+        await pool.replay(vid, 7, agrees=False)
+    assert pool.status(vid) == "running" and pool.hold().status == "held"
+    assert _rewinds_owed(core) == []
+
+    again = _restart(pool, tmp_path)
+    assert again.db.get(Verification, vid).status == "queued"  # it will be replayed again
+    assert (await _schedule(pool)).resume_step == 10            # nothing was rejected yet
+    assert _checkpoint_steps(pool) == [5, 10]
+
+
+async def test_a_stop_in_the_middle_of_a_rewind_still_removes_the_rejected_checkpoint(
+        pool, tmp_path, monkeypatch):
+    """It stopped after the job's record went back and before the checkpoint's file was deleted.
+    Nothing named the file any more, so it stayed, and was served, for ever."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    early, late = _checkpoint(pool, 5), _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    monkeypatch.setattr(core.checkpoints, "merged_steps", _stop_now)   # runs after the commit
+    with pytest.raises(RuntimeError):
+        await pool.replay(vid, 7, agrees=False)
+    assert _checkpoint_steps(pool) == [5] and late.exists()
+
+    app = create_app(_config(tmp_path))                 # the coordinator starts again
+    again = app.state.core
+    await again.scheduler.tick()
+    client = TestClient(app)
+    assert client.get(f"/jobs/{job.id}/checkpoints/10").status_code == 404
+    assert client.get(f"/jobs/{job.id}/checkpoints/5").status_code == 200
+    assert not late.exists() and early.exists()
+    assert _rewinds_owed(again) == []
+
+
+async def test_a_rewind_left_on_record_is_applied_once_more_and_then_never_again(
+        pool, tmp_path, monkeypatch):
+    """It stopped after the job had gone back and before that was crossed off. The next start
+    applies it again, which changes nothing, and crosses it off: a rewind applied at every start
+    would take each time a checkpoint that carries nothing about what it rests on."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    early = _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    distrust_from = core.distrust_from
+
+    async def then_stop(*args, **kwargs):
+        await distrust_from(*args, **kwargs)
+        raise RuntimeError("the coordinator stopped here")
+
+    monkeypatch.setattr(core, "distrust_from", then_stop)
+    with pytest.raises(RuntimeError):
+        await pool.replay(vid, 7, agrees=False)
+    assert _checkpoint_steps(pool) == [5]
+
+    again = _restart(pool, tmp_path)
+    assert len(_rewinds_owed(again)) == 1
+    await again.scheduler.tick()
+    assert _rewinds_owed(again) == [] and _checkpoint_steps(pool) == [5] and early.exists()
+
+    # A checkpoint past the rejected step with no record of what it rests on, as from before the
+    # upgrade: applying the rewind once more would take it.
+    probe = again.checkpoints.merged_path(job.id, 12)
+    probe.write_bytes(b"old")
+    again.db.add(Checkpoint(job_id=job.id, step=12, path=str(probe)))
+    again.db.update(Job, job.id, last_checkpoint_step=12)
+    _restart(pool, tmp_path)
+    assert (await _schedule(pool)).resume_step == 12
+    assert _checkpoint_steps(pool) == [5, 12] and probe.exists()
+
+
+@pytest.mark.parametrize("first", ["old-epoch", "retry"])
+async def test_two_rewinds_cut_short_by_one_stop_are_both_applied(
+        pool, tmp_path, plain_merge, first):
+    """A retry resumed from the checkpoint of step 10; then a replay of the old epoch's step 7
+    failed, and the retry kept back two sampled steps. Both rewinds were waiting for a checkpoint
+    merge when the coordinator stopped. The retry's alone would only take back its own step 15."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    first_data = await _upload(pool, 5)
+    await _upload(pool, 10)
+    old = await pool.sample(7)
+    await pool.hand_over(old, 7)
+    assert (await _retry(pool)).resume_step == 10
+    await _upload(pool, 15)
+    kept = {step: await core.verification.request_replay(job, "third", 2, 0, step)
+            for step in (12, 13)}
+    before = pool.book()
+
+    async def reject_old():
+        await pool.replay(old, 7, agrees=False)
+
+    async def reject_retry():
+        for step, vid in kept.items():
+            await core.verification.on_bundle_ready("third", P.VerifyBundleReady(
+                verify_id=vid, job_id=job.id, stage_idx=0, step=step, error="bundle no longer held"))
+
+    rejections = [(reject_old, lambda: pool.status(old) == "failed"),
+                  (reject_retry, lambda: pool.status(kept[13]) == "refused")]
+    if first == "retry":
+        rejections.reverse()
+    async with core.checkpoint_lock(job.id):            # a merge under way: both rewinds wait
+        waiting = []
+        for reject, done in rejections:
+            waiting.append(asyncio.ensure_future(reject()))
+            await _until(done)
+        for task in waiting:                            # the coordinator stops here
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+    assert len(_rewinds_owed(core)) == 2
+
+    again = _restart(pool, tmp_path)
+    assert (await _schedule(pool)).resume_step == 5
+    assert _checkpoint_steps(pool) == [5] and _rewinds_owed(again) == []
+    assert again.checkpoints.merged_path(job.id, 5).read_bytes() == first_data
+    assert not any(again.checkpoints.merged_path(job.id, s).exists() for s in (10, 15))
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_stop_before_a_finished_job_heard_of_a_failed_check_still_marks_its_adapter(
+        pool, tmp_path, monkeypatch):
+    core, job = pool.core, pool.job
+    for step in range(1, 8):
+        await pool.step(step)
+    _checkpoint(pool, 20)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    pool.end_epoch()
+    job.row.status = "completed"
+    core.db.save(job.row)
+    before = pool.book()
+    monkeypatch.setattr(core.verification, "_caught", _stop)
+    with pytest.raises(RuntimeError):
+        await pool.replay(vid, 7, agrees=False)
+
+    again = _restart(pool, tmp_path)
+    await again.scheduler.tick()
+    row = again.db.get(Job, job.id)
+    assert row.status == "completed" and row.last_checkpoint_step == 20     # not reopened
+    assert "step 7" in row.error and "failed verification" in row.error
+    assert _rewinds_owed(again) == []
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_job_whose_rewind_cannot_be_applied_does_not_start(pool, tmp_path, monkeypatch):
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    monkeypatch.setattr(core.verification, "_caught", _stop)
+    with pytest.raises(RuntimeError):
+        await _disagree(pool)
+
+    again = _restart(pool, tmp_path)
+    again.distrust_from = _stop                          # the disk or the database fails
+    assert await _schedule(pool) is None                # it waits rather than start from step 10
+    assert len(_rewinds_owed(again)) == 1
+    del again.distrust_from
+    assert (await _schedule(pool)).resume_step == 5
+    assert _rewinds_owed(again) == []
+
+
+async def test_the_scheduler_waits_for_a_rewind_under_way_rather_than_start_from_its_checkpoint(
+        pool):
+    """The rewind waited for a checkpoint merge while the scheduler ran: it started the next
+    epoch from the rejected checkpoint, which the rewind then had to abort."""
+    core, job = pool.core, pool.job
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    await pool.join("third", pool.host_token, mem=16 << 30)
+
+    def assignments():
+        return [m for sent in pool.sent.values() for m in sent if isinstance(m, P.StageAssignment)]
+
+    async with core.checkpoint_lock(job.id):            # a merge under way: the rewind waits
+        failing = asyncio.ensure_future(pool.replay(vid, 7, agrees=False))
+        await _until(lambda: pool.status(vid) == "failed")
+        scheduling = asyncio.ensure_future(core.scheduler.tick())
+        await asyncio.sleep(0.05)
+        assert assignments() == []
+    await failing
+    await scheduling
+    assert [a.resume_step for a in assignments()] == [5]
+    assert job.current.epoch == 2 and not job.current.closed
+    assert _rewinds_owed(core) == []
+
+
+async def test_a_failed_check_from_before_the_upgrade_is_not_applied_at_a_start(pool, tmp_path):
+    """A pool's history holds failed checks whose rewinds were done long ago, by rules that took
+    more: only a rewind recorded with its verdict is applied again."""
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _checkpoint(pool, 10)
+    vid = await pool.sample(7)
+    await pool.hand_over(vid, 7)
+    pool.core.db.update(Verification, vid, status="failed", detail="replay mismatch",
+                        finished_at=now())
+
+    again = _restart(pool, tmp_path)
+    assert (await _schedule(pool)).resume_step == 10
+    assert _checkpoint_steps(pool) == [5, 10] and _rewinds_owed(again) == []

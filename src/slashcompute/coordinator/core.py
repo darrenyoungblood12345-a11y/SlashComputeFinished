@@ -31,7 +31,7 @@ from slashcompute.common.reliable import is_sequenced
 from slashcompute.community.auth import Auth
 from slashcompute.community.credits import Credits
 from slashcompute.coordinator.checkpoints import CheckpointStore
-from slashcompute.coordinator.db import Checkpoint, Database, Job, Node, StageRun, now
+from slashcompute.coordinator.db import Checkpoint, Database, Job, Node, Rewind, StageRun, now
 from slashcompute.coordinator.ledger import Ledger
 from slashcompute.coordinator.recovery import Recovery
 from slashcompute.coordinator.registry import Assignment, CloseFn, NodeState, Registry, SendFn
@@ -379,6 +379,36 @@ class Coordinator:
             else:
                 return
             await self.recovery.abort_epoch(job, why, count=False)
+
+    async def apply_rewinds(self) -> set[str]:
+        """Apply every rewind still on record (Rewind): a failed check wrote it with its verdict,
+        and a stop came before the job had gone back, or before that was crossed off. Applying
+        one again changes nothing already done (distrust_from). Each is then removed, never to
+        be applied at a later start: checkpoints from before they recorded what they rest on would
+        be taken each time. Returns the jobs one could not be applied to: none may start."""
+        with self.db.session() as s:
+            owed = s.exec(select(Rewind).order_by(Rewind.created_at)).all()
+        blocked: set[str] = set()
+        for r in owed:
+            job = self.jobs.get(r.job_id)
+            try:
+                if job is not None:
+                    await self.distrust_from(job, r.epoch, r.step, r.reason)
+            except Exception:
+                log.exception("job %s could not go back before step %d of epoch %d", r.job_id,
+                              r.step, r.epoch)
+                blocked.add(r.job_id)
+                continue
+            self.rewind_done(r.verify_id)
+        return blocked
+
+    def rewind_done(self, verify_id: str) -> None:
+        """Cross off the rewind a verdict recorded, once distrust_from has returned for it."""
+        with self.db.session() as s:
+            row = s.get(Rewind, verify_id)
+            if row is not None:
+                s.delete(row)
+                s.commit()
 
     # ------------------------------------------------------------ agent sessions
 

@@ -110,8 +110,13 @@ class Scheduler:
         return next(iter(self.waiting()), None)
 
     async def tick(self) -> None:
+        # First what a stop cut short: an epoch must not start from a checkpoint a failed check
+        # has rejected but its job has not yet been taken back from.
+        blocked = await self.core.apply_rewinds()
         pool = len(self.core.registry.pool())
         for job in self.waiting():
+            if job.id in blocked:
+                continue
             if not await self._load_profile(job):
                 continue
             need = job.spec.min_stages

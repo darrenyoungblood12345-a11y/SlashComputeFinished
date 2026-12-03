@@ -54,7 +54,7 @@ from slashcompute.common.canary import compare_stats, expected_stats
 from slashcompute.common.protocol import (
     StepMetrics, UsageSample, VerifyBundleReady, VerifyFetch, VerifyRequest, VerifyResult,
 )
-from slashcompute.coordinator.db import Node, StageRun, UsageRecord, Verification, now
+from slashcompute.coordinator.db import Node, Rewind, StageRun, UsageRecord, Verification, now
 from slashcompute.coordinator.scheduler import TERMINAL
 from slashcompute.metering.flops import replay_flops, stage_step_flops
 from slashcompute.transport.serialization import digest
@@ -119,7 +119,8 @@ class VerificationManager:
         return self.core.db.get(Verification, vid)
 
     def _finish(self, v: Verification, status: str, detail: str | None = None,
-                rel_error: float | None = None, *, take: str | None = None) -> float:
+                rel_error: float | None = None, *, take: str | None = None,
+                distrust: bool | None = None) -> float:
         """Record how a check ended and, in the same transaction, what that costs the node it
         was a check of. ``take`` is what the node loses of its hold for the epoch: ``"step"``
         the sampled step if it is still held, ``"so_far"`` every step held up to now,
@@ -127,11 +128,19 @@ class VerificationManager:
         step goes back at most once, so a step already taken is never taken again out of what
         was earned since. Returns the FLOPs taken back.
 
+        ``distrust`` (by default, a failed replay) says the verdict also puts in doubt what the
+        node computed, so the job must go back before the first step of the epoch it failed or
+        kept back. That is recorded here too (a Rewind) and crossed off once _caught has done it.
+
         One transaction, because a failed verdict written on its own and followed by a crash
-        left a hold that looked payable after the restart."""
+        left a hold that looked payable after the restart, and a job that resumed from the
+        rejected step."""
         core = self.core
         v.status, v.detail, v.rel_error, v.finished_at = status, detail, rel_error, now()
         blamed = status in ("failed", "refused")
+        if distrust is None:
+            distrust = status == "failed" and v.kind == "replay"
+        rewind = blamed and distrust and None not in (v.job_id, v.epoch, v.step)
 
         def record(s) -> None:
             s.merge(v)
@@ -146,6 +155,15 @@ class VerificationManager:
                 if row is not None:
                     row.canary_passed = False
                     s.add(row)
+            if rewind:
+                rejected = s.exec(select(Verification.step).where(
+                    Verification.kind == "replay", Verification.job_id == v.job_id,
+                    Verification.epoch == v.epoch, Verification.target_node_id == v.target_node_id,
+                    Verification.status.in_(["failed", "refused"]),
+                    Verification.step != None)).all()  # noqa: E711
+                s.merge(Rewind(verify_id=v.id, job_id=v.job_id, epoch=v.epoch,
+                               step=min([*rejected, v.step]),
+                               reason=f"node {v.target_node_id[:8]} failed verification: {detail}"))
 
         amount = 0.0
         if take is not None and v.job_id is not None:
@@ -198,11 +216,12 @@ class VerificationManager:
         for hiding what a replay would show. Whether its stage still runs makes no difference:
         a stage can stop whenever it likes, and an agent keeps a step's bundle until the
         coordinator has had its report (also after its stage ended)."""
-        self._finish(v, "refused", detail, take="so_far")
         limit = self.core.cfg.verify_max_target_errors
         refused = [r for r in self._replays(v.job_id, v.epoch, v.target_node_id)
-                   if r.status == "refused"]
-        if strike and len(refused) >= limit:
+                   if r.status == "refused" and r.id != v.id]
+        caught = strike and len(refused) + 1 >= limit   # known first: its rewind goes with it
+        self._finish(v, "refused", detail, take="so_far", distrust=caught)
+        if caught:
             await self._caught(v, f"kept back {limit} sampled steps")
 
     async def _caught(self, v: Verification, reason: str, amount: float = 0.0, *,
@@ -230,6 +249,7 @@ class VerificationManager:
             suspect = [r.step for r in self._replays(v.job_id, v.epoch, v.target_node_id)
                        if r.status in ("failed", "refused") and r.step is not None]
             await core.distrust_from(job, v.epoch, min(suspect, default=v.step), why)
+            core.rewind_done(v.id)      # the one _finish recorded with the verdict
 
     def settle_holds(self) -> int:
         """Pay every hold whose epoch has ended with no replay of it still open. Returns how
@@ -506,7 +526,7 @@ class VerificationManager:
                 detail = (f"billed {record.billed_flops:.3e} FLOPs for a step that cost "
                           f"{cost:.3e}")
         amount = self._finish(v, "failed" if detail else "passed", detail, err,
-                              take="all" if detail else None)
+                              take="all" if detail else None, distrust=not overbilled)
         if detail:
             # A step billed above its cost was still computed right: nothing to redo.
             await self._caught(v, detail, amount, distrust=not overbilled)
