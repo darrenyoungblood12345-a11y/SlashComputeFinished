@@ -230,8 +230,9 @@ with an error, it disconnects for longer than `SLASHCOMPUTE_RECONNECT_GRACE_S`, 
 `SLASHCOMPUTE_GRACE_PERIOD_S`), the steps it ran after the job's last checkpoint are lost: the next
 epoch runs them again and is charged for them again. They go back to the job instead of being paid
 twice; the coordinator log says `ended it with N step(s) after the checkpoint`. Everything up to the
-checkpoint is paid as usual, and the Mac is not treated as a cheat. On a pool where no other Mac
-could check it, it is paid for them as before.
+checkpoint is paid as usual, and the Mac is not treated as a cheat. A checkpoint still being stored
+when the epoch ends is not kept: the job resumes from the one before it, and that is the checkpoint
+meant here. On a pool where no other Mac could check it, it is paid for them as before.
 
 The coordinator samples a step when it reads the step's report. An agent keeps what a replay
 needs for every step from then until the coordinator has acknowledged that report, and for a

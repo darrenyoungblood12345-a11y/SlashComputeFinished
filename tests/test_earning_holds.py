@@ -2275,3 +2275,130 @@ async def test_an_honest_node_that_crashes_once_loses_only_the_steps_after_the_c
         assert not s.exec(select(Verification).where(Verification.status.in_(
             ["failed", "refused"]))).all()
     assert pool.book() == pytest.approx(before)
+
+
+# --------------------------------------------------------------------------- checkpoint-abort-forfeits-retained-work-51ec
+# Scan finding checkpoint-abort-forfeits-retained-work-51ec: a node ended its epoch while the
+# epoch's checkpoint was being merged. Its steps after the job's last checkpoint went back to the
+# job, and then the merge moved the job on to the new checkpoint anyway, so the retry resumed from
+# it: the job kept steps nobody was paid for.
+
+
+@pytest.fixture
+def held_merge(monkeypatch, plain_merge):
+    """A merge (plain_merge's) waits in the coordinator's worker thread until it is let go, so
+    the loop does other things while an upload awaits it."""
+    started, go = threading.Event(), threading.Event()
+
+    def merge(parts, out):
+        started.set()
+        assert go.wait(10)
+        out.write_bytes(b"".join(p.read_bytes() for p in parts))
+
+    monkeypatch.setattr("slashcompute.coordinator.checkpoints.merge_checkpoints", merge)
+    return started, go
+
+
+async def _while_merging(pool, held, step, *meanwhile):
+    """The epoch running uploads its checkpoint of ``step``, and ``meanwhile`` run on the loop,
+    in order, while the coordinator merges it. Returns the error the upload was refused with
+    (None if it was taken)."""
+    started, go = held
+    upload = asyncio.ensure_future(_upload(pool, step))
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+        for then in meanwhile:
+            await then()
+    finally:
+        go.set()
+    try:
+        await upload
+    except ValueError as e:
+        return e
+    return None
+
+
+def _node_ends_it(pool, how):
+    """The worker ends epoch 1 itself, one of the ways that costs it its steps after the job's
+    last checkpoint."""
+    core = pool.core
+
+    async def drain_overruns():
+        node = core.registry.get("worker")
+        node.draining, node.drain_deadline = True, time.monotonic() - 1
+        await core.recovery.tick()
+
+    async def leaves():
+        await core.recovery.on_node_lost("worker", "heartbeat timeout")
+
+    async def fails():
+        await _fails_itself(pool, 1, 10)
+
+    return {"its drain overran": drain_overruns, "it left": leaves, "its stage failed": fails}[how]
+
+
+@pytest.mark.parametrize("how", ["its drain overran", "it left", "its stage failed"])
+async def test_a_checkpoint_still_merging_when_its_node_ends_the_epoch_is_not_kept(
+        pool, held_merge, how):
+    core, job = pool.core, pool.job
+    before = pool.book()
+    core.registry.get("worker").assignment = Assignment(job.id, 1, 0)
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    refused = await _while_merging(pool, held_merge, 10, _node_ends_it(pool, how))
+
+    retry = await _retry(pool)
+    # Steps 6 to 10 went back to the job, which runs them again: it pays for what it keeps.
+    assert retry.resume_step == 5
+    assert pool.spent() == pytest.approx(retry.resume_step * pool.cost)
+    assert isinstance(refused, ValueError)
+    assert job.row.last_checkpoint_step == 5 and core.db.get(Job, job.id).last_checkpoint_step == 5
+    assert _checkpoint_steps(pool) == [5]
+    assert not core.checkpoints.merged_path(job.id, 10).exists()
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_retry_that_starts_while_the_old_epoch_merges_keeps_its_own_checkpoint(
+        pool, held_merge):
+    """The other order: the retry started from the checkpoint of step 5 before the old epoch's
+    merge of step 10 was done. The job's resume point then jumped to step 10 under the retry,
+    and the retry's own upload of step 10 was not merged, as a recorded step never is again."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    retries = []
+
+    async def retry():
+        retries.append(await _retry(pool))
+
+    refused = await _while_merging(pool, held_merge, 10, _node_ends_it(pool, "its stage failed"),
+                                   retry)
+    [asg] = retries
+    assert asg.resume_step == 5
+    ours = await _upload(pool, 10)                              # the retry's own, of the same step
+    assert core.checkpoints.merged_path(job.id, 10).read_bytes() == ours
+    record = _checkpoint_rows(pool)[10]
+    assert (record.epoch, record.parent_step) == (asg.epoch, 5)
+    assert job.row.last_checkpoint_step == 10
+    assert isinstance(refused, ValueError)
+    assert pool.spent() == pytest.approx(5 * pool.cost)         # 6 to 10 went back to the job
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_checkpoint_recorded_before_its_node_ends_the_epoch_is_kept_and_paid(
+        pool, plain_merge):
+    """Recorded first, it is what the epoch ended at: the node loses nothing up to it."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    await _upload(pool, 10)
+    await _fails_itself(pool, 1, 10)
+    retry = await _retry(pool)
+    assert retry.resume_step == 10 and _checkpoint_steps(pool) == [5, 10]
+    assert pool.spent() == pytest.approx(10 * pool.cost)
+    assert pool.book() == pytest.approx(before)

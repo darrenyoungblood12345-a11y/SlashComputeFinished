@@ -302,6 +302,16 @@ class Coordinator:
             fresh = step > job.row.last_checkpoint_step
             merged = await self.off_loop(self.checkpoints.store_stage, job_id, epoch, step,
                                          stage_idx, data, len(cur.plans), fresh)
+            if job.current is not cur or cur.closed:
+                # Ended while it merged. A node that ended it itself has already lost its steps
+                # after the job's last checkpoint (Recovery._lost_steps, which cannot wait for
+                # this lock: distrust_from holds it when it ends an epoch), and a retry may
+                # already run from that checkpoint. So the job keeps that one: this merge is
+                # dropped, file and all (the step has no record, so nobody can be reading it),
+                # and a later epoch's upload of the step merges its own.
+                if merged is not None:
+                    merged.unlink(missing_ok=True)
+                raise ValueError("unknown or stale job epoch")
             if merged is not None and step > job.row.last_checkpoint_step:
                 job.row.last_checkpoint_step = step
                 # With what it is built on, and in one write with the job's resume point, which
