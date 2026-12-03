@@ -205,7 +205,11 @@ Signing in is covered in [google-sign-in.md](google-sign-in.md), with a table of
 means.
 
 **Earnings say "pending checks".** A training step is charged to its job at once but only held for
-the Mac that ran it. The hold is paid when the epoch has ended and every step sampled from it has
+the Mac that ran it. It is charged what the Mac reports, but never more than what the step's own
+rows cost: the coordinator draws them from the job's dataset as the Mac does (until it has read the
+dataset, and for a dataset it cannot read, up to the most any step can cost). Where another Mac
+could replay its work, one of each Mac's steps in every epoch is sampled, besides the usual 1 in
+20. The hold is paid when the epoch has ended and every step sampled from it has
 been replayed by another Mac, or after `SLASHCOMPUTE_VERIFY_QUEUE_TIMEOUT_S` (300 s) if no other
 Mac became free to replay it. On a pool with a single Mac that wait is the whole delay, and the
 sampled steps themselves (about 1 in 20, `SLASHCOMPUTE_VERIFY_RATE`) are not paid: nobody could
@@ -218,8 +222,16 @@ replays left waiting get the same 300 s from the restart.
 |---|---|---|
 | `passed` | Another Mac recomputed the step and agreed | Paid with the rest of the epoch |
 | `failed` | The replay disagreed, the uploaded bundle was not what the Mac committed to at step time, or the step was billed above what its rows cost | The Mac's whole hold for that epoch goes back to the job, the epoch restarts without it, and it gets no work until it reconnects and passes a canary. Unless only the bill was wrong, the job also goes back to its newest checkpoint that is not built on the rejected step; a retry that started from before that step and trained it again keeps its checkpoints (the job's `error` says so; a job that had already completed is not reopened, and its `error` says so if its adapter contains the rejected step) |
-| `refused` | The Mac did not hand over a sampled step (an error, no upload within `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S`, or it left), whether or not its stage had stopped by then | Nothing it was held for in that epoch so far is paid; it goes on earning from there. `SLASHCOMPUTE_VERIFY_MAX_TARGET_ERRORS` (2) of these in one epoch count as `failed`; leaving does not count towards it |
+| `refused` | The Mac did not hand over a sampled step (an error, no upload within `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S`, or it left), whether or not its stage had stopped by then | Nothing it was held for in that epoch so far is paid; it goes on earning from there. `SLASHCOMPUTE_VERIFY_MAX_TARGET_ERRORS` (2) of these in one job count as `failed` (a new epoch does not start the count again; leaving does not count towards it), and so does the first one after a `failed` in an earlier epoch of the job. On a pool where no other Mac could check it, only those of one epoch count |
 | `error` | Nobody's fault: no verifier, a verifier that broke, a coordinator restart | The sampled step is not paid (it was never checked); the rest of the epoch is |
+
+**A Mac was paid for fewer steps than it ran.** When a Mac ends an epoch itself (its stage stops
+with an error, it disconnects for longer than `SLASHCOMPUTE_RECONNECT_GRACE_S`, or its Stop overran
+`SLASHCOMPUTE_GRACE_PERIOD_S`), the steps it ran after the job's last checkpoint are lost: the next
+epoch runs them again and is charged for them again. They go back to the job instead of being paid
+twice; the coordinator log says `ended it with N step(s) after the checkpoint`. Everything up to the
+checkpoint is paid as usual, and the Mac is not treated as a cheat. On a pool where no other Mac
+could check it, it is paid for them as before.
 
 An agent keeps what a replay needs for every step until the coordinator has acknowledged that
 step's report, on disk if need be (`~/.slashcompute/agent/jobs/<job>/epoch<n>/bundle_<step>.safetensors`),

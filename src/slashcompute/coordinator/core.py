@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional, TypeVar
 
+import numpy as np
 from pydantic import BaseModel
 from sqlmodel import select
 
@@ -42,7 +43,7 @@ from slashcompute.coordinator.verification import VerificationManager
 from slashcompute.common.config import allowed_model
 from slashcompute.jobs import LoraFinetuneSpec, parse_spec
 from slashcompute.metering.flops import max_stage_step_flops
-from slashcompute.pipeline.data import check_dataset
+from slashcompute.pipeline.data import batch_seq_len, check_dataset, row_lengths
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -109,6 +110,10 @@ class Coordinator:
         self.verification = VerificationManager(self)
         self.jobs: dict[str, JobRuntime] = {}
         self._checkpoint_locks: dict[str, asyncio.Lock] = {}
+        # job id -> how many tokens each row of its dataset has (None: it could not be read),
+        # and the reads under way. See read_rows.
+        self._rows: dict[str, Optional[np.ndarray]] = {}
+        self._row_reads: dict[str, asyncio.Task] = {}
         self._tasks: list[asyncio.Task] = []
         # MLX must not be driven from several threads at once, so all of the coordinator's
         # tensor and file work shares one thread.
@@ -144,11 +149,15 @@ class Coordinator:
         self._tasks = [asyncio.create_task(self._every(name, tick)) for name, tick in (
             ("recovery", self.recovery.tick), ("verification", self.verification.tick),
             ("scheduler", self.scheduler.tick))]
+        for job in self.jobs.values():
+            if job.row.status not in TERMINAL:
+                self.read_rows(job)     # before its stages report steps again
 
     async def stop(self) -> None:
-        for task in self._tasks:
+        reads = [t for t in self._row_reads.values() if not t.done()]
+        for task in self._tasks + reads:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._tasks, *reads, return_exceptions=True)
         self._tasks = []
         self._mlx.shutdown(wait=False, cancel_futures=True)
 
@@ -201,6 +210,7 @@ class Coordinator:
         self.db.add(row)
         job = JobRuntime(row=row, spec=spec)
         self.jobs[job_id] = job
+        self.read_rows(job)             # long done when its first step is reported
         log.info("job %s submitted: %s steps=%d", job_id, spec.model, spec.steps)
         return job
 
@@ -574,15 +584,69 @@ class Coordinator:
         return cur is not None and cur.epoch == epoch and any(
             p.stage_idx == stage_idx and p.node_id == node_id for p in cur.plans)
 
-    def _max_step_flops(self, job: JobRuntime, cur: EpochState, stage_idx: int) -> float:
+    def read_rows(self, job: JobRuntime) -> Optional[asyncio.Task]:
+        """Start reading how many tokens each row of the job's dataset has (what its steps are
+        billed by, see _step_flops), or join the read under way. Off the loop: text rows are
+        tokenized, and the first look at a model may fetch its tokenizer from the Hub. The task's
+        result is the lengths, or None if they cannot be read; a failed read is not tried again.
+        None outside an event loop (the read then starts with the job's first step)."""
+        task = self._row_reads.get(job.id)
+        if job.id in self._rows or (task is not None and not task.cancelled()):
+            return task
+        try:
+            task = asyncio.get_running_loop().create_task(self._read_rows(job))
+        except RuntimeError:
+            return None
+        self._row_reads[job.id] = task
+        # Finished jobs bill nothing more: their rows need not be kept.
+        for job_id in [j for j in self._rows if j not in self.jobs
+                       or self.jobs[j].row.status in TERMINAL]:
+            self._rows.pop(job_id, None)
+            self._row_reads.pop(job_id, None)
+        return task
+
+    async def _read_rows(self, job: JobRuntime) -> Optional[np.ndarray]:
+        if self.jobs.get(job.id) is not job:
+            return None                 # abandoned before the read began: its folder is gone
+        try:
+            lengths = await asyncio.to_thread(row_lengths, self.checkpoints.root / job.id /
+                                              "dataset.jsonl", job.spec.model, job.spec.max_seq_len)
+        except Exception as e:
+            log.warning("job %s: could not read the rows of its dataset (%s); each of its steps "
+                        "is billed up to the most a step can cost", job.id, e)
+            lengths = None
+        self._rows[job.id] = lengths
+        return lengths
+
+    def _rows_now(self, job: JobRuntime) -> Optional[np.ndarray]:
+        """The job's row lengths if they have been read (see read_rows, which this starts)."""
+        if job.id not in self._rows:
+            self.read_rows(job)
+        return self._rows.get(job.id)
+
+    def _max_step_flops(self, job: JobRuntime, cur: EpochState, stage_idx: int,
+                        seq_len: Optional[int] = None) -> float:
         """The most one step of this stage can cost, from what the coordinator itself knows:
-        the model's shape, the layers it planned for the stage and the job's batch limits.
-        Zero for a stage it cannot size, so a step is never billed on the stage's word alone."""
+        the model's shape, the layers it planned for the stage and the job's batch size, with
+        every row ``seq_len`` long (by default as long as the job allows). Zero for a stage it
+        cannot size, so a step is never billed on the stage's word alone."""
         plan = next((p for p in cur.plans if p.stage_idx == stage_idx), None)
         if plan is None or job.profile is None:
             return 0.0
         return max_stage_step_flops(job.profile, plan.layer_start, plan.layer_end,
-                                    job.spec.batch_size, job.spec.max_seq_len)
+                                    job.spec.batch_size, seq_len or job.spec.max_seq_len)
+
+    def _step_flops(self, job: JobRuntime, cur: EpochState, stage_idx: int, step: int) -> float:
+        """What ``step`` of this stage costs: its own rows, drawn from the job's dataset as its
+        first stage draws them (data.batch_rows) and padded to the longest of them as it pads
+        them. A step's rows depend only on the job's seed and the step, so the coordinator does
+        not need the stage's word for how long they were. Until it has read the dataset's rows
+        (or if it cannot), the most any step of the stage can cost."""
+        lengths = self._rows_now(job)
+        if lengths is None:
+            return self._max_step_flops(job, cur, stage_idx)
+        seq_len = batch_seq_len(lengths, step, job.spec.batch_size, job.spec.seed)
+        return self._max_step_flops(job, cur, stage_idx, seq_len)
 
     async def _on_step(self, node_id: str, msg: StepMetrics) -> None:
         job = self.jobs.get(msg.job_id)
@@ -602,14 +666,15 @@ class Coordinator:
             return
         cur.steps_seen.add((msg.stage_idx, msg.step))
         cur.last_progress = time.monotonic()
-        # The reported FLOPs are the stage's own figure, so they are billed only up to what
-        # the step can cost. A claim that is not a positive number (NaN included) bills nothing.
-        claimed, ceiling = float(msg.usage.flops), self._max_step_flops(job, cur, msg.stage_idx)
-        flops = min(claimed, ceiling) if claimed > 0 else 0.0
-        if claimed > ceiling:
-            log.warning("job %s stage %d step %d: node %s reported %.3e FLOPs, but the step can "
-                        "cost at most %.3e; billing that", job.id, msg.stage_idx, msg.step,
-                        node_id[:8], claimed, ceiling)
+        # The reported FLOPs are the stage's own figure, so they are billed only up to what the
+        # step's rows cost. A claim that is not a positive number (NaN included) bills nothing.
+        claimed = float(msg.usage.flops)
+        cost = self._step_flops(job, cur, msg.stage_idx, msg.step)
+        flops = min(claimed, cost) if claimed > 0 else 0.0
+        if claimed > cost:
+            log.warning("job %s stage %d step %d: node %s reported %.3e FLOPs, but the step "
+                        "costs %.3e; billing that", job.id, msg.stage_idx, msg.step,
+                        node_id[:8], claimed, cost)
         job.last_step_flops = flops
         acct = self.credits.job_account(job.id)
         node = self.registry.get(node_id)
@@ -630,7 +695,7 @@ class Coordinator:
         # Before the budget check: the step that spends the last of the budget is paid like any
         # other, so it is checked like any other, and its bundle is asked for while the stage
         # still runs (a cancelled stage no longer holds it).
-        await self.verification.on_step(job, node_id, msg)
+        await self.verification.on_step(job, node_id, msg, billed=take)
         if spent and job.row.status not in TERMINAL:  # the await above may have ended it
             await self.cancel_job(job)
             job.row.error = "FLOP budget spent"

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import random
 import secrets
 import sqlite3
 import threading
@@ -28,12 +29,14 @@ from slashcompute.community.credits import POT_ID, InsufficientCredits
 from slashcompute.coordinator.app import create_app
 from slashcompute.coordinator.core import Coordinator
 from slashcompute.coordinator.db import (
-    Checkpoint, EarningHold, Job, JobAccount, StageRun, User, Verification, now,
+    Checkpoint, EarningHold, Job, JobAccount, Node, StageRun, User, Verification, now,
 )
 from slashcompute.coordinator.partitioner import StagePlan
+from slashcompute.coordinator.registry import Assignment
 from slashcompute.coordinator.scheduler import EpochState
 from slashcompute.jobs import LoraFinetuneSpec
 from slashcompute.metering import stage_step_flops
+from slashcompute.pipeline.data import load_examples, make_batch
 from slashcompute.pipeline.model_profile import profile_model
 from slashcompute.transport.serialization import digest
 
@@ -163,6 +166,7 @@ async def pool(core, tiny_model, tiny_dataset):
     p = Pool(core, tiny_model, tiny_dataset)
     await p.join("worker", p.host_token)
     await p.join("checker", p.other_token)
+    await core.read_rows(p.job)     # as on a pool, done before the first step is reported
     return p
 
 
@@ -248,7 +252,7 @@ async def test_a_step_billed_above_what_its_rows_cost_fails_its_replay(pool):
     ceiling = core._max_step_flops(pool.job, pool.job.current, 0)
     assert ceiling > pool.cost * 2
     await pool.step(1, flops=ceiling)
-    assert pool.spent() == pytest.approx(ceiling)
+    assert pool.spent() == pytest.approx(_row_cost(pool.job, 1))  # what the step's rows cost
     vid = await pool.sample(1)
     await pool.hand_over(vid, 1)
     await pool.replay(vid, 1, agrees=True)
@@ -1772,3 +1776,277 @@ async def test_a_failed_check_from_before_the_upgrade_is_not_applied_at_a_start(
     again = _restart(pool, tmp_path)
     assert (await _schedule(pool)).resume_step == 10
     assert _checkpoint_steps(pool) == [5, 10] and _rewinds_owed(again) == []
+
+
+# --------------------------------------------------------------------------- what a step bills
+
+
+def _row_cost(job, step):
+    """What an honest stage meters for ``step`` of ``job``: its rows drawn and padded as the
+    first stage draws and pads them (make_batch), through the whole model."""
+    spec = job.spec
+    batch = make_batch(load_examples(spec.dataset_path, spec.model, spec.max_seq_len), step,
+                       spec.batch_size, spec.seed)
+    return stage_step_flops(job.profile, 0, job.profile.num_layers, batch.inputs.size,
+                            batch.inputs.shape[1], True)
+
+
+async def _report(pool, epoch, step, flops=None, job=None):
+    """The worker's report of ``step`` in ``epoch`` (Pool.step reports epoch 1 of the pool's job)."""
+    t = pool.tensors(step)
+    await pool.core._on_step("worker", P.StepMetrics(
+        job_id=(job or pool.job).id, epoch=epoch, stage_idx=0, step=step, loss=1.0,
+        in_digest=digest(t["x_in"]), out_digest=digest(t["out"]),
+        usage=P.UsageSample(flops=pool.cost if flops is None else flops, tokens=2 * SEQ,
+                            peak_mem_bytes=1, resident_mem_bytes=1, mem_byte_seconds=1.0,
+                            wall_s=1.0, busy_s=0.5)))
+
+
+def _next_epoch(pool, resume=None) -> int:
+    """The scheduler starts the job's next epoch on the worker, from its last checkpoint (or
+    from ``resume``). Returns the epoch."""
+    core, job = pool.core, pool.job
+    epoch, layers = job.row.epoch + 1, job.profile.num_layers
+    resume = job.row.last_checkpoint_step if resume is None else resume
+    job.current = EpochState(epoch=epoch, plans=[StagePlan(0, "worker", 0, layers, 0)],
+                             resume_step=resume)
+    job.row.epoch, job.row.status = epoch, "running"
+    core.db.save(job.row)
+    core.db.add(StageRun(job_id=job.id, epoch=epoch, stage_idx=0, node_id="worker",
+                         layer_start=0, layer_end=layers))
+    core.registry.get("worker").assignment = Assignment(job.id, epoch, 0)
+    return epoch
+
+
+def _sampled(pool, epoch) -> list[int]:
+    with pool.core.db.session() as s:
+        return sorted(v.step for v in s.exec(select(Verification).where(
+            Verification.kind == "replay", Verification.job_id == pool.job.id,
+            Verification.epoch == epoch)).all())
+
+
+async def _fails_itself(pool, epoch, last_step):
+    """The worker's stage stops with an error of its own (out of memory, say)."""
+    await pool.core.recovery.on_stage_finished("worker", P.StageFinished(
+        job_id=pool.job.id, epoch=epoch, stage_idx=0, reason="error", last_step=last_step,
+        detail="out of memory"))
+
+
+async def test_a_step_claimed_at_the_most_it_could_cost_is_billed_what_its_rows_cost(pool):
+    """Each step was billed up to the most any step of the stage could cost: every row as long
+    as the job allows. A node that claimed that for every step was paid 30 to 75 times what
+    the tiny job's short rows cost, and only a sampled step could show it."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    ceiling = core._max_step_flops(job, job.current, 0)
+    for step in range(1, 8):
+        await pool.step(step, flops=ceiling)
+    billed = {r.step: r.billed_flops for r in core.ledger.job_records(job.id)}
+    assert billed == {step: pytest.approx(_row_cost(job, step)) for step in range(1, 8)}
+    assert max(billed.values()) < ceiling / 25
+    assert pool.spent() == pytest.approx(sum(billed.values()))
+    assert core.credits.pending_earnings(pool.host.id) == pytest.approx(sum(billed.values()))
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_an_honest_step_is_billed_what_it_reports_and_never_more(pool):
+    core, job = pool.core, pool.job
+    claims = {step: _row_cost(job, step) for step in range(1, 6)}   # what an honest stage meters
+    claims[6] = _row_cost(job, 6) / 3                               # less than its rows cost
+    for step, claim in claims.items():
+        await pool.step(step, flops=claim)
+    billed = {r.step: r.billed_flops for r in core.ledger.job_records(job.id)}
+    assert billed == claims                                         # to the last FLOP
+
+
+async def test_until_the_rows_of_a_dataset_are_read_a_step_is_billed_up_to_its_ceiling(
+        core, tiny_model, tiny_dataset, monkeypatch):
+    """The coordinator needs the dataset's rows (and for text, the model's tokenizer) to know
+    what a step's rows cost. Without them it bills as before: up to the most a step can cost."""
+    def unreadable(*a):
+        raise OSError("tokenizer not available")
+
+    monkeypatch.setattr("slashcompute.coordinator.core.row_lengths", unreadable)
+    pool = Pool(core, tiny_model, tiny_dataset)
+    await pool.join("worker", pool.host_token)
+    assert await core.read_rows(pool.job) is None
+    ceiling = core._max_step_flops(pool.job, pool.job.current, 0)
+    await pool.step(1, flops=1e15)
+    assert pool.spent() == pytest.approx(ceiling)
+
+
+async def test_a_node_cannot_spend_a_budget_faster_than_its_batches_cost(pool):
+    """One node reporting steps, each claiming far more than it cost: the budget lasts as many
+    steps as the real batches allow, then the job is cancelled as spent."""
+    core, spec = pool.core, pool.job.spec
+    job = core.submit(spec.model_copy())
+    job.profile = pool.job.profile
+    await core.read_rows(job)
+    costs = [_row_cost(job, step) for step in range(1, 21)]
+    budget = sum(costs[:3]) + costs[3] / 2
+    core.credits.reserve_job(pool.requester.id, job.id, budget)
+    job.current = EpochState(epoch=1, plans=[StagePlan(0, "worker", 0, job.profile.num_layers, 0)])
+    job.row.status, job.row.epoch = "running", 1
+    before = pool.book()
+    reported = 0
+    for step in range(1, 21):
+        if job.row.status == "cancelled":
+            break
+        await _report(pool, 1, step, flops=1e15, job=job)
+        reported += 1
+    assert (reported, job.row.error) == (4, "FLOP budget spent")
+    billed = [r.billed_flops for r in core.ledger.job_records(job.id)]
+    assert billed == pytest.approx(costs[:3] + [costs[3] / 2])
+    assert core.credits.job_account(job.id).spent_flops == pytest.approx(budget)
+    assert pool.book() == pytest.approx(before)
+
+
+# --------------------------------------------------------------------------- a checked step per epoch
+
+
+async def test_every_epoch_a_node_bills_in_has_a_sampled_step_and_not_a_fixed_one(pool):
+    """Each step was sampled on its own at verify_rate (1 in 20), so a short epoch usually had
+    none, and its steps were paid on the node's word. Now one of each node's steps is drawn as
+    it bills the first: over many draws every epoch has one, and it can be any of its steps."""
+    core = pool.core
+    core.cfg.verify_rate = 0.05
+    first = []
+    for seed in range(200):
+        core.verification.rng = random.Random(seed)
+        epoch = _next_epoch(pool, resume=15)                    # five steps left: 16..20
+        for step in range(16, 21):
+            await _report(pool, epoch, step)
+        sampled = _sampled(pool, epoch)
+        assert sampled, seed
+        first.append(sampled[0])
+        pool.job.current.closed = True
+    assert set(first) == set(range(16, 21))
+
+
+async def test_the_drawn_step_comes_no_later_than_the_epochs_next_checkpoint(pool):
+    """A node that ends its own epoch is paid up to the job's last checkpoint (see below), so
+    the step drawn to be checked comes before the first checkpoint the epoch makes."""
+    core = pool.core
+    core.cfg.verify_rate, core.cfg.checkpoint_every = 0.05, 4
+    first = set()
+    for seed in range(100):
+        core.verification.rng = random.Random(seed)
+        epoch = _next_epoch(pool, resume=0)
+        for step in range(1, 9):
+            await _report(pool, epoch, step)
+        first.add(_sampled(pool, epoch)[0])
+        pool.job.current.closed = True
+    assert first == {1, 2, 3, 4}
+
+
+async def test_with_nobody_to_check_a_node_it_is_sampled_and_paid_as_before(pool):
+    """A pool of one Mac (or, on a public pool, of one account's Macs) has nobody to replay a
+    step: nothing that needs a check changes there. Steps are sampled as they always were, a
+    node that ends its own epoch keeps what it billed, and keeping steps back is counted per
+    epoch."""
+    core, job = pool.core, pool.job
+    await core.recovery.on_node_lost("checker", "disconnected")
+    assert core.verification.can_check("worker") is False
+    core.cfg.verify_rate = 0.05
+    for seed in range(100):
+        core.verification.rng, today = random.Random(seed), random.Random(seed)
+        epoch = _next_epoch(pool, resume=10)
+        for step in range(11, 21):
+            await _report(pool, epoch, step)
+        assert _sampled(pool, epoch) == [s for s in range(11, 21) if today.random() < 0.05], seed
+        job.current.closed = True
+
+    core.cfg.verify_rate = 0.0
+    spent = pool.spent()
+    for _ in range(2):
+        epoch = _next_epoch(pool, resume=0)
+        await _report(pool, epoch, 1)
+        vid = await core.verification.request_replay(job, "worker", epoch, 0, 1)
+        await pool.hand_over(vid, 1, error="bundle no longer held")
+        assert pool.status(vid) == "refused"                    # step 1 goes back to the job
+        await _report(pool, epoch, 2)
+        await _fails_itself(pool, epoch, 2)
+    assert core.registry.get("worker").canary_passed is True    # one kept back in each epoch
+    assert pool.spent() == pytest.approx(spent + 2 * pool.cost)  # step 2 of each, as before
+
+
+# --------------------------------------------------------------------------- ending one's own epoch
+
+
+async def test_a_node_that_ends_its_own_epoch_cannot_bill_the_same_steps_again(pool):
+    """Each epoch resumes from the job's last checkpoint, so the steps after it are run and
+    billed again. A node that ended its own epoch (an error of its own stage) could bill them
+    once per epoch, up to max_recoveries times, all paid."""
+    core = pool.core
+    before = pool.book()
+    for step in range(1, 6):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    for step in range(6, 11):
+        await pool.step(step)
+    epoch = 1
+    for _ in range(5):
+        await _fails_itself(pool, epoch, 10)
+        epoch = _next_epoch(pool)                               # from the checkpoint of step 5
+        for step in range(6, 11):
+            await _report(pool, epoch, step)
+    assert pool.spent() == pytest.approx(10 * pool.cost)        # each step once
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_node_that_ends_its_own_epoch_keeps_its_strikes(pool):
+    """Keeping back verify_max_target_errors (2) sampled steps in one epoch catches a node. The
+    count started again with every epoch, and a node ends its own epoch whenever it likes."""
+    core, job = pool.core, pool.job
+    await pool.step(1)
+    first = await pool.sample(1)
+    await pool.hand_over(first, 1, error="bundle no longer held")
+    assert core.registry.get("worker").canary_passed is True
+    await _fails_itself(pool, 1, 1)
+
+    epoch = _next_epoch(pool)
+    await _report(pool, epoch, 1)
+    second = await core.verification.request_replay(job, "worker", epoch, 0, 1)
+    await pool.hand_over(second, 1, error="bundle no longer held")
+    assert pool.status(second) == "refused"
+    assert core.registry.get("worker").canary_passed is False   # the second in the job
+    assert job.current.closed
+
+
+async def test_a_node_caught_in_an_earlier_epoch_has_no_step_to_keep_back(pool):
+    core, job = pool.core, pool.job
+    await pool.step(1)
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    await pool.replay(vid, 1, agrees=False)
+    assert pool.status(vid) == "failed"
+    core.registry.get("worker").canary_passed = True            # it reconnected and passed one
+
+    epoch = _next_epoch(pool)
+    await _report(pool, epoch, 1)
+    again = await core.verification.request_replay(job, "worker", epoch, 0, 1)
+    await pool.hand_over(again, 1, error="bundle no longer held")
+    assert core.registry.get("worker").canary_passed is False
+    assert job.current.closed
+
+
+async def test_an_honest_node_that_crashes_once_loses_only_the_steps_after_the_checkpoint(pool):
+    """The lid of a Mac closes: its steps after the last checkpoint are lost and the job runs
+    them again, so they are not paid twice. Everything the job keeps is paid as usual, and the
+    Mac is not treated as a cheat."""
+    core, credits, job = pool.core, pool.core.credits, pool.job
+    before = pool.book()
+    core.registry.get("worker").assignment = Assignment(job.id, 1, 0)
+    for step in range(1, 13):
+        await pool.step(step)
+    _checkpoint(pool, 10)
+    await core.recovery.on_node_lost("worker", "heartbeat timeout")
+    assert job.current.closed and job.row.status == "recovering" and job.row.recoveries == 1
+    assert pool.spent() == pytest.approx(10 * pool.cost)        # steps 11 and 12 run again
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(10 * pool.cost)
+    assert core.db.get(Node, "worker").canary_passed is not False
+    with core.db.session() as s:
+        assert not s.exec(select(Verification).where(Verification.status.in_(
+            ["failed", "refused"]))).all()
+    assert pool.book() == pytest.approx(before)

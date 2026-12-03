@@ -9,13 +9,17 @@ Three mechanisms:
   committed at step time, then a *different* idle node recomputes the output
   and the two are compared within a tolerance. If no other node is idle the
   replay waits (for example until the job finishes and frees its nodes).
+  Where another Mac could replay a node's steps, one of each node's steps in each
+  epoch it bills in is sampled too (``_drawn``): which one is drawn among its first
+  billed steps, up to the epoch's next checkpoint.
 * Canary: on join (and periodically when idle) a node runs a seeded matmul
   whose statistics the coordinator computes independently. Nodes that fail
   are excluded from scheduling.
 
 Failures mark the affected usage records ``disputed``, and they cost money: a training step
-is charged to its job at once but only *held* for the node that ran it (Credits.hold_step).
-A sampled step is paid only if its replay passed:
+is charged to its job at once, at no more than what its rows cost (Coordinator._step_flops),
+but only *held* for the node that ran it (Credits.hold_step). A sampled step is paid only if
+its replay passed:
 
 * The hold is paid once its epoch has ended and no replay of it is still open.
 * A failed replay forfeits the node's whole hold for that epoch back to the job, ends the
@@ -25,11 +29,20 @@ A sampled step is paid only if its replay passed:
   that epoch so far, whether its stage is still running or has stopped: agents keep a step's
   bundle until the coordinator has had its report, so there is nothing honest about not having
   it, and a step that could be dodged by stopping first would never be checked.
-  ``verify_max_target_errors`` of those in one epoch count as a failed replay. An upload that
+  ``verify_max_target_errors`` of those in one job count as a failed replay, and a node whose
+  replay failed in an earlier epoch of the job has none to spare (``_strikes``). An upload that
   could not reach the coordinator is not one yet: the agent tries again, and the step counts as
   not handed over only if ``verify_fetch_timeout_s`` passes without it.
 * An ``error`` is nobody's fault (no verifier, a verifier that broke, a coordinator restart).
   Nobody is blamed, but the sampled step went unchecked, so it alone is not paid.
+* A node that ends its own epoch (its stage stops with an error, it leaves, its drain overruns)
+  is not paid for the steps it billed after the job's last checkpoint: the next epoch runs them
+  again (Recovery._lost_steps).
+
+Where no other Mac could replay a node's steps (``can_check``: not on a pool of one Mac, nor on
+a public pool whose other Macs share its account), it is paid as it always was: its steps are
+sampled at ``verify_rate`` only, ending its own epoch costs it nothing, and only what it keeps
+back in one epoch counts towards catching it.
 
 A verdict and what it costs are written in one transaction (``_finish``), and a hold is never
 paid while a failed replay of it is on record (``settle_holds``). A hold is kept step by step,
@@ -40,6 +53,7 @@ already returned is not taken again out of steps earned since.
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 import uuid
@@ -68,6 +82,8 @@ log = logging.getLogger(__name__)
 OPEN = ("fetching", "queued", "running")
 # Rounding room when a billed step is compared with what its replayed shape costs.
 COST_SLACK = 1e-6
+# How on_node_lost records a sampled step its node could not hand over because it left.
+LEFT_DETAIL = "target node left before uploading bundle"
 
 
 def relative_error(claimed: np.ndarray, replay: np.ndarray) -> float:
@@ -82,6 +98,9 @@ class VerificationManager:
         self.core = core
         self.rng = random.Random()
         self._canary_expected: dict[str, tuple[int, int]] = {}
+        # job id -> (epoch, {node id: billed steps to go until the one drawn to be checked, 0
+        # once one of its steps has been sampled}). See _drawn.
+        self._draws: dict[str, tuple[int, dict[str, int]]] = {}
 
     def recover(self) -> None:
         """What a previous run of the coordinator left half done (called once the jobs are
@@ -217,12 +236,36 @@ class VerificationManager:
         a stage can stop whenever it likes, and an agent keeps a step's bundle until the
         coordinator has had its report (also after its stage ended)."""
         limit = self.core.cfg.verify_max_target_errors
-        refused = [r for r in self._replays(v.job_id, v.epoch, v.target_node_id)
-                   if r.status == "refused" and r.id != v.id]
-        caught = strike and len(refused) + 1 >= limit   # known first: its rewind goes with it
+        # Known before the verdict is written, so that its rewind goes with it. This step is
+        # not on record as kept back yet, so it is counted in here.
+        caught = strike and self._strikes(v) + 1 >= limit
         self._finish(v, "refused", detail, take="so_far", distrust=caught)
         if caught:
             await self._caught(v, f"kept back {limit} sampled steps")
+
+    def _strikes(self, v: Verification) -> int:
+        """What counts towards catching ``v``'s node for keeping sampled steps back: each step it
+        kept back in this epoch and, where its work can be checked, each one it kept back in the
+        job's earlier epochs too (a node ends its own epoch whenever it likes, so a new one must
+        not wipe the slate), and the whole allowance if a replay of it failed in one of them. A
+        step it could not hand over because it left counts only in its own epoch, as before."""
+        limit = self.core.cfg.verify_max_target_errors
+        with self.core.db.session() as s:
+            q = select(Verification).where(
+                Verification.kind == "replay", Verification.job_id == v.job_id,
+                Verification.target_node_id == v.target_node_id)
+            if not self.can_check(v.target_node_id):
+                q = q.where(Verification.epoch == v.epoch)
+            rows = list(s.exec(q).all())
+        strikes = 0
+        for r in rows:
+            if r.epoch == v.epoch:
+                strikes += r.status == "refused"
+            elif r.status == "failed":
+                strikes += limit
+            elif r.status == "refused" and r.detail != LEFT_DETAIL:
+                strikes += 1
+        return strikes
 
     async def _caught(self, v: Verification, reason: str, amount: float = 0.0, *,
                       distrust: bool = True) -> None:
@@ -331,12 +374,67 @@ class VerificationManager:
             return [n for n in idle if not same_account(n)]
         return sorted(idle, key=same_account)
 
+    def can_check(self, target_node_id: str) -> bool:
+        """Is there a Mac in the pool that may replay this node's steps, now or once it is free
+        (the rule of _verifiers, busy Macs included)? Not on a pool of one Mac, nor on a public
+        pool whose other Macs all belong to the node's account. Where there is none, a node is
+        paid on its word as it always was: nothing that needs a check applies to it."""
+        core = self.core
+        owner = self._owner(target_node_id)
+        for n in core.registry.nodes.values():
+            if n.node_id == target_node_id or not n.in_pool or not n.canary_passed:
+                continue
+            if core.cfg.public_pool and owner is not None and self._owner(n.node_id) == owner:
+                continue
+            return True
+        return False
+
     # ------------------------------------------------------------ per step
 
-    async def on_step(self, job: "JobRuntime", node_id: str, msg: StepMetrics) -> None:
+    async def on_step(self, job: "JobRuntime", node_id: str, msg: StepMetrics,
+                      billed: float = 0.0) -> None:
         self._chain_check(job, node_id, msg)
-        if self.rng.random() < self.core.cfg.verify_rate:
+        sampled = self.rng.random() < self.core.cfg.verify_rate
+        if self._drawn(job, node_id, msg, billed, sampled) or sampled:
             await self.request_replay(job, node_id, msg.epoch, msg.stage_idx, msg.step)
+
+    def _drawn(self, job: "JobRuntime", node_id: str, msg: StepMetrics, billed: float,
+               sampled: bool) -> bool:
+        """Is this the step drawn to be checked in the node's epoch? Each step is sampled at
+        ``verify_rate`` on its own, so a short epoch often had none and was paid on the node's
+        word. Now, where its work can be checked, a node that bills a step in an epoch has one of
+        its first billed steps drawn as it bills the first: if no other step of it has been
+        sampled by then, that one is. Which one is a secret until its report has been read (the
+        decision is made then, as the agent keeps a step's bundle only until its report is
+        acknowledged), and it comes no later than the epoch's last step or its next checkpoint,
+        whichever is first (see _window)."""
+        rate = self.core.cfg.verify_rate
+        if billed <= 0 or rate <= 0:
+            return False
+        epoch, draws = self._draws.get(job.id, (None, {}))
+        if epoch != msg.epoch:
+            draws = {}
+            self._draws[job.id] = (msg.epoch, draws)
+        left = draws.get(node_id)
+        if left == 0 or sampled:
+            draws[node_id] = 0
+            return False
+        if left is None:
+            if not self.can_check(node_id):
+                return False                    # sampled as it always was
+            left = self.rng.randint(1, self._window(job, msg.step))
+        draws[node_id] = left - 1
+        return left == 1
+
+    def _window(self, job: "JobRuntime", step: int) -> int:
+        """How many billed steps, from ``step`` on, the one drawn to be checked is chosen among:
+        no more than lie between two samples at ``verify_rate``, than the epoch has left, or than
+        come up to its next checkpoint. The last, because a node that ends its own epoch is paid
+        only up to the checkpoint (Recovery.abort_epoch): whatever it is paid has been sampled."""
+        cfg = self.core.cfg
+        every = job.spec.checkpoint_every or cfg.checkpoint_every
+        return max(1, min(math.ceil(1 / cfg.verify_rate), job.spec.steps - step + 1,
+                          every - (step - 1) % every))
 
     def _chain_check(self, job: "JobRuntime", node_id: str, msg: StepMetrics) -> None:
         key = (msg.epoch, msg.step)
