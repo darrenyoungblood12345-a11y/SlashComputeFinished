@@ -11,15 +11,19 @@ Three mechanisms:
   replay waits (for example until the job finishes and frees its nodes).
   Where another Mac could replay a node's steps, one of each node's steps in each
   epoch it bills in is sampled too (``_drawn``): which one is drawn among its first
-  billed steps, up to the epoch's next checkpoint.
+  billed steps, up to the epoch's next checkpoint or the last step the job's budget is
+  sure to pay for (a job whose budget runs out is cancelled there). The step that
+  spends the budget is sampled if none of its node's steps in the epoch has been.
 * Canary: on join (and periodically when idle) a node runs a seeded matmul
   whose statistics the coordinator computes independently. Nodes that fail
   are excluded from scheduling.
 
 Failures mark the affected usage records ``disputed``, and they cost money: a training step
-is charged to its job at once, at no more than what its rows cost (Coordinator._step_flops),
-but only *held* for the node that ran it (Credits.hold_step). A sampled step is paid only if
-its replay passed:
+is charged to its job at once, at no more than what its rows cost (Coordinator._step_flops;
+until the coordinator has read them, the most a step can cost, and what a step still held
+then was billed above its rows' cost goes back to the job once they are read), but only
+*held* for the node that ran it (Credits.hold_step). A sampled step is paid only if its
+replay passed:
 
 * The hold is paid once its epoch has ended and no replay of it is still open.
 * A failed replay forfeits the node's whole hold for that epoch back to the job, ends the
@@ -494,22 +498,25 @@ class VerificationManager:
     # ------------------------------------------------------------ per step
 
     async def on_step(self, job: "JobRuntime", node_id: str, msg: StepMetrics,
-                      billed: float = 0.0) -> None:
+                      billed: float = 0.0, last: bool = False) -> None:
         self._chain_check(job, node_id, msg)
         sampled = self.rng.random() < self.core.cfg.verify_rate
-        if self._drawn(job, node_id, msg, billed, sampled) or sampled:
+        if self._drawn(job, node_id, msg, billed, sampled, last) or sampled:
             await self.request_replay(job, node_id, msg.epoch, msg.stage_idx, msg.step)
 
     def _drawn(self, job: "JobRuntime", node_id: str, msg: StepMetrics, billed: float,
-               sampled: bool) -> bool:
+               sampled: bool, last: bool = False) -> bool:
         """Is this the step drawn to be checked in the node's epoch? Each step is sampled at
         ``verify_rate`` on its own, so a short epoch often had none and was paid on the node's
         word. Now, where its work can be checked, a node that bills a step in an epoch has one of
         its first billed steps drawn as it bills the first: if no other step of it has been
         sampled by then, that one is. Which one is a secret until its report has been read (the
         decision is made then, as the agent keeps a step's bundle only until its report is
-        acknowledged), and it comes no later than the epoch's last step or its next checkpoint,
-        whichever is first (see _window)."""
+        acknowledged), and it comes no later than the epoch's last step, its next checkpoint or
+        the last step the job's budget is sure to pay for, whichever is first (see _window).
+        ``last``: this step spent what was left of the budget, so the node bills no later step in
+        the epoch; if none of its steps has been sampled, this one is (steps reported out of
+        order can spend the budget sooner than _window reckons)."""
         rate = self.core.cfg.verify_rate
         if billed <= 0 or rate <= 0:
             return False
@@ -524,19 +531,50 @@ class VerificationManager:
         if left is None:
             if not self.can_check(node_id):
                 return False                    # sampled as it always was
-            left = self.rng.randint(1, self._window(job, msg.step))
+            left = self.rng.randint(1, self._window(job, msg.stage_idx, msg.step))
+        if last:
+            left = 1
         draws[node_id] = left - 1
         return left == 1
 
-    def _window(self, job: "JobRuntime", step: int) -> int:
+    def _window(self, job: "JobRuntime", stage_idx: int, step: int) -> int:
         """How many billed steps, from ``step`` on, the one drawn to be checked is chosen among:
-        no more than lie between two samples at ``verify_rate``, than the epoch has left, or than
-        come up to its next checkpoint. The last, because a node that ends its own epoch is paid
-        only up to the checkpoint (Recovery.abort_epoch): whatever it is paid has been sampled."""
+        no more than lie between two samples at ``verify_rate``, than the epoch has left, than
+        come up to its next checkpoint, or than the job's budget is sure to pay for. The
+        checkpoint, because a node that ends its own epoch is paid only up to the checkpoint
+        (Recovery.abort_epoch): whatever it is paid has been sampled. The budget, because a job
+        whose budget runs out is cancelled there, and its nodes are paid for what they billed:
+        a step drawn after that would never come (_paid_for)."""
         cfg = self.core.cfg
         every = job.spec.checkpoint_every or cfg.checkpoint_every
-        return max(1, min(math.ceil(1 / cfg.verify_rate), job.spec.steps - step + 1,
+        most = max(1, min(math.ceil(1 / cfg.verify_rate), job.spec.steps - step + 1,
                           every - (step - 1) % every))
+        return self._paid_for(job, stage_idx, step, most)
+
+    def _paid_for(self, job: "JobRuntime", stage_idx: int, step: int, most: int) -> int:
+        """How many of a stage's steps from ``step`` on (``step`` itself, billed already, and at
+        most ``most``) it reports before the job's budget can run out, its steps being reported
+        in order: before its step ``s``, the other stages may bill theirs up to ``s`` and it its
+        own before ``s``, each at what its rows cost (Coordinator._step_flops, the most a step is
+        billed). Steps already billed are in the budget left."""
+        core, cur = self.core, job.current
+        acct = core.credits.job_account(job.id)
+        if acct is None or cur is None:
+            return most
+        left = acct.reserved_flops - acct.spent_flops
+
+        def cost(idx: int, s: int) -> float:
+            return 0.0 if (idx, s) in cur.steps_seen else core._step_flops(job, cur, idx, s)
+
+        others = [p.stage_idx for p in cur.plans if p.stage_idx != stage_idx]
+        ahead, paid = sum(cost(idx, step) for idx in others), 1
+        for s in range(step + 1, step + most):
+            ahead += sum(cost(idx, s) for idx in others)
+            if ahead >= left:
+                break
+            paid += 1
+            ahead += cost(stage_idx, s)
+        return paid
 
     def _chain_check(self, job: "JobRuntime", node_id: str, msg: StepMetrics) -> None:
         key = (msg.epoch, msg.step)

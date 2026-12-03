@@ -207,9 +207,11 @@ means.
 **Earnings say "pending checks".** A training step is charged to its job at once but only held for
 the Mac that ran it. It is charged what the Mac reports, but never more than what the step's own
 rows cost: the coordinator draws them from the job's dataset as the Mac does (until it has read the
-dataset, and for a dataset it cannot read, up to the most any step can cost). Where another Mac
-could replay its work, one of each Mac's steps in every epoch is sampled, besides the usual 1 in
-20. The hold is paid when the epoch has ended and every step sampled from it has
+dataset, up to the most any step can cost; a read that failed is tried again a minute later, and
+what a step still held was charged above its rows' cost then goes back to the job). Where another
+Mac could replay its work, one of each Mac's steps in every epoch is sampled, besides the usual 1
+in 20, also in an epoch that ends because the job's budget ran out. The hold is paid when the
+epoch has ended and every step sampled from it has
 been replayed by another Mac, or after `SLASHCOMPUTE_VERIFY_QUEUE_TIMEOUT_S` (300 s) if no other
 Mac became free to replay it. On a pool with a single Mac that wait is the whole delay, and the
 sampled steps themselves (about 1 in 20, `SLASHCOMPUTE_VERIFY_RATE`) are not paid: nobody could

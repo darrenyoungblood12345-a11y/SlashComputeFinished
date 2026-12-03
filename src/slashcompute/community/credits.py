@@ -338,6 +338,36 @@ class Credits:
             s.commit()
             return amount
 
+    def lower_held_steps(self, job_id: str,
+                         cost: Callable[[int, int, int], Optional[float]]) -> float:
+        """Charge each step of ``job_id`` still held for its node no more than ``cost(epoch,
+        stage_idx, step)`` (None: as it is) and return the rest to the job's reserve: for steps
+        billed before the coordinator knew what they cost. Steps paid or returned are not
+        touched. Returns the FLOPs returned; the job's account as in forfeit_hold."""
+        with self._spend_lock, self.db.session() as s:
+            acct = s.get(JobAccount, job_id)
+            if acct is None:
+                return 0.0
+            back = 0.0
+            for hold, row in s.exec(select(EarningHold, HeldStep).where(
+                    EarningHold.job_id == job_id, EarningHold.status == "held",
+                    HeldStep.hold_id == EarningHold.id, HeldStep.status == "held")).all():
+                most = None if row.step is None else cost(hold.epoch, row.stage_idx, row.step)
+                if most is None or row.flops <= most:
+                    continue
+                back += row.flops - most
+                hold.flops -= row.flops - most
+                row.flops = most
+                s.add(row)
+                s.add(hold)
+            if back:
+                acct.spent_flops = max(0.0, acct.spent_flops - back)
+                s.add(acct)
+                s.add(CreditTxn(user_id=acct.user_id, kind="consumed", amount=-back,
+                                job_id=job_id, note="billed above what its rows cost"))
+                s.commit()
+            return back
+
     @staticmethod
     def _held_steps(s: Session, hold: EarningHold,
                     step: Optional[tuple[int, int]] = None) -> list[HeldStep]:
