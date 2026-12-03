@@ -22,6 +22,7 @@ from slashcompute.coordinator.checkpoints import BadCheckpoint, CheckpointNotSto
 from slashcompute.coordinator.core import MAX_DATASET_BYTES, Coordinator
 from slashcompute.coordinator.db import Verification
 from slashcompute.coordinator.inference_accounting import CoreAccounting
+from slashcompute.coordinator.verification import BundleNotStored
 from slashcompute.inference.config import InferenceSettings
 from slashcompute.inference.coordinator.service import InferenceService, mount
 from slashcompute.jobs import parse_spec
@@ -409,6 +410,9 @@ def create_app(cfg: EngineConfig, advertise: bool = False,
             core.verification.store_bundle(vid, await request.body())
         except KeyError:
             raise HTTPException(404, "no verification awaiting a bundle")
+        except BundleNotStored:
+            # Our own disk: on record as ours (store_bundle), and an agent tries a 503 again.
+            raise HTTPException(503, "The coordinator could not store this bundle; try again.")
         return {"ok": True}
 
     @app.get("/verify/{vid}/bundle")

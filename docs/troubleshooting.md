@@ -222,8 +222,8 @@ replays left waiting get the same 300 s from the restart.
 |---|---|---|
 | `passed` | Another Mac recomputed the step and agreed | Paid with the rest of the epoch |
 | `failed` | The replay disagreed, the uploaded bundle was not what the Mac committed to at step time, or the step was billed above what its rows cost | The Mac's whole hold for that epoch goes back to the job, the epoch restarts without it, and it gets no work until it reconnects and passes a canary. Unless only the bill was wrong, the job also goes back to its newest checkpoint that is not built on the rejected step; a retry that started from before that step and trained it again keeps its checkpoints (the job's `error` says so; a job that had already completed is not reopened, and its `error` says so if its adapter contains the rejected step) |
-| `refused` | The Mac did not hand over a sampled step (an error of any kind, no upload within `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S` of having the request, or it left and did not hand it over in time), whether or not its stage had stopped by then | Nothing it was held for in that epoch so far is paid; it goes on earning from there. `SLASHCOMPUTE_VERIFY_MAX_TARGET_ERRORS` (2) of these in one job count as `failed` (a new epoch does not start the count again; leaving does not count towards it, whether or not the Mac comes back), and so does the first one after a `failed` in an earlier epoch of the job. On a pool where no other Mac could check it, only those of one epoch count |
-| `error` | Nobody's fault: no verifier, a verifier that broke, a coordinator restart | The sampled step is not paid (it was never checked); the rest of the epoch is |
+| `refused` | The Mac did not hand over a sampled step (an error of any kind other than the coordinator failing to store the bundle, no upload within `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S` of having the request, or it left and did not hand it over in time), whether or not its stage had stopped by then | Nothing it was held for in that epoch so far is paid; it goes on earning from there. `SLASHCOMPUTE_VERIFY_MAX_TARGET_ERRORS` (2) of these in one job count as `failed` (a new epoch does not start the count again; leaving does not count towards it, whether or not the Mac comes back), and so does the first one after a `failed` in an earlier epoch of the job. On a pool where no other Mac could check it, only those of one epoch count |
+| `error` | Nobody's fault: no verifier, a verifier that broke, a coordinator restart, a bundle the coordinator could not store | The sampled step is not paid (it was never checked); the rest of the epoch is |
 
 **A Mac was paid for fewer steps than it ran.** When a Mac ends an epoch itself (its stage stops
 with an error, it disconnects for longer than `SLASHCOMPUTE_RECONNECT_GRACE_S`, or its Stop overran
@@ -275,14 +275,20 @@ it), a worker that crashed just after a step was sampled, or a Mac that kept the
 
 The coordinator waits `SLASHCOMPUTE_VERIFY_FETCH_TIMEOUT_S` (120 s) for the bundle from when the
 agent has the request, not from the sampling: a request held back while the Mac reconnects is not
-counted. An upload that cannot reach the coordinator is tried again until shortly before that wait
-is over, so a network outage shorter than that costs nothing; one that lasts longer still makes
-the step `refused`, and the agent's log says `verify bundle upload could not reach the
-coordinator`. (With a coordinator from before this, the agent tries for about 30 s.) A Mac that
-drops out of the pool (`SLASHCOMPUTE_RECONNECT_GRACE_S`, 60 s, without coming back) is asked again
-for its sampled steps when it rejoins, and is waited for until heartbeat timeout + reconnect grace
-+ fetch timeout (200 s by default) after the sampling; one back later than that loses what it was
-held for in that epoch so far, as leaving always did.
+counted. An upload that cannot reach the coordinator, or is answered with a server error on the way
+(a 5xx such as a proxy's 502, 503 or 504, or a 429), is tried again until shortly before that wait
+is over, each try with its timeouts cut to what is left of it, so an outage shorter than that costs
+nothing; one that lasts longer still makes the step `refused`, and the agent's log says `verify
+bundle upload could not reach the coordinator`. (With a coordinator from before this, the agent
+tries for about 30 s.) Any other answer, such as a 413 from a proxy, turns the bundle down and makes
+the step `refused` at once. A bundle that reached the coordinator but that it could not store (its
+own disk failed; its log says `could not store the bundle`) is not held against the Mac, whatever
+its agent reports: the agent is answered 503 and tries again, and if no try gets it stored before
+the wait is over, the step ends as `error`, also with an agent from before this, which tries once. A
+Mac that drops out of the pool (`SLASHCOMPUTE_RECONNECT_GRACE_S`, 60 s, without coming back) is
+asked again for its sampled steps when it rejoins, and is waited for until heartbeat timeout +
+reconnect grace + fetch timeout (200 s by default) after the sampling; one back later than that
+loses what it was held for in that epoch so far, as leaving always did.
 
 ## Is the app running the code you think?
 

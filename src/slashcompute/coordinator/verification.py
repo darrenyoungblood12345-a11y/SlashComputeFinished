@@ -41,8 +41,11 @@ its replay passed:
   spare (``_strikes``).
 * The node has ``verify_fetch_timeout_s`` to upload the bundle from when its agent has the
   request (has acknowledged it), not from the sampling: a request waiting for the node to
-  reconnect is not its time. An upload that could not reach the coordinator is retried within
-  it. A node that leaves the pool is waited for and asked again if it comes back, until the
+  reconnect is not its time. An upload that could not reach the coordinator, or met a server
+  error on the way, is retried within it. A bundle the coordinator was sent and could not store
+  (its own disk failed) is its own fault, whatever the node then reports: the step stays asked
+  for, and if no retry gets it stored in time, it ends as an ``error`` (``store_bundle``). A
+  node that leaves the pool is waited for and asked again if it comes back, until the
   most an honest node can need (``_fetch_due``); if the bundle does not come, or the node is
   back without it, it costs what is held so far without a strike, as leaving always did
   (``LEFT_DETAIL``).
@@ -111,6 +114,13 @@ class _Fetch:
     node: Optional["NodeState"]     # the registration it was sent to; None once that one left
     since: Optional[float] = None   # when the node had it (its agent acknowledged it)
     left: bool = False              # its node left the pool after it was asked
+    # Why the coordinator could not store the bundle it was last sent (store_bundle); None
+    # until then, and again once one is stored.
+    unstored: Optional[str] = None
+
+
+class BundleNotStored(RuntimeError):
+    """The coordinator could not store a bundle it was sent: its own fault, not the node's."""
 
 
 def relative_error(claimed: np.ndarray, replay: np.ndarray) -> float:
@@ -416,6 +426,10 @@ class VerificationManager:
         v = self._get(v.id)          # re-read: it may have moved on while we sent
         if v is None or v.status != "fetching":
             return
+        if fetch.unstored:
+            # We could not store the bundle it sent, and no retry got one stored: our fault.
+            self._no_verdict(v, f"the coordinator could not store its bundle: {fetch.unstored}")
+            return
         await self._not_delivered(v, LEFT_DETAIL if fetch.left else "bundle not uploaded in time",
                                   strike=not fetch.left)
 
@@ -558,10 +572,32 @@ class VerificationManager:
     # ------------------------------------------------------------ bundle
 
     def store_bundle(self, vid: str, data: bytes) -> None:
+        """Keep the bundle uploaded for ``vid`` (``KeyError`` if no check waits for one), whole or
+        not at all. Failing to store it is the coordinator's own disk failing, not the node: it is
+        logged and remembered with the request (``_Fetch.unstored``), so that nothing the node
+        then reports about its upload counts as keeping the step back (on_bundle_ready, _chase),
+        and ``BundleNotStored`` asks its agent to try again."""
         v = self._get(vid)
         if v is None or v.kind != "replay" or v.status != "fetching":
             raise KeyError(vid)
-        self.bundle_path(vid).write_bytes(data)
+        fetch = self._fetches.get(vid)
+        if fetch is None:            # as _chase would keep it
+            fetch = self._fetches[vid] = _Fetch(self.core.registry.get(v.target_node_id),
+                                                since=v.created_at)
+        try:
+            path = self.bundle_path(vid)
+            tmp = path.with_name(f".{uuid.uuid4().hex}.{path.name}")
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        except Exception as e:
+            log.error("verification %s: could not store the bundle node %s sent", vid[:8],
+                      v.target_node_id[:8], exc_info=e)
+            fetch.unstored = str(e) or type(e).__name__
+            raise BundleNotStored(f"could not store the bundle of verification {vid}") from e
+        fetch.unstored = None
 
     async def on_bundle_ready(self, node_id: str, msg: VerifyBundleReady) -> None:
         v = self._get(msg.verify_id)
@@ -574,6 +610,14 @@ class VerificationManager:
             # handed over costs (``_expire``).
             log.warning("verification %s: node %s could not upload its bundle yet: %s",
                         v.id[:8], node_id[:8], msg.error)
+            return
+        fetch = self._fetches.get(v.id)
+        if fetch is not None and fetch.unstored:
+            # It sent the bundle and we could not store it (store_bundle), so what it reports
+            # now is no refusal (an older agent reports our 503 as a plain error). The step stays
+            # asked for in case a retry gets through; if none does, nobody is blamed (_chase).
+            log.warning("verification %s: node %s reports %r after its bundle could not be "
+                        "stored; still waiting for it", v.id[:8], node_id[:8], msg.error)
             return
         if msg.error or not self.bundle_path(v.id).exists():
             # Whatever reason it gives: an agent keeps a step's bundle until it is handed over,
