@@ -611,3 +611,19 @@ def test_job_needing_more_macs_than_the_pool_does_not_block_later_jobs(core):
     c = core.submit(_spec(core))
     asyncio.run(core.scheduler.tick())
     assert a.row.status == "queued" and c.row.status == "queued"
+
+
+def test_a_job_whose_model_cannot_be_read_fails(core, monkeypatch):
+    reads = []
+
+    def gone(model):
+        reads.append(model)
+        raise FileNotFoundError(f"{model}: no such folder")
+
+    monkeypatch.setattr("slashcompute.coordinator.scheduler.profile_model", gone)
+    _online(core, "n1", {})
+    job = core.submit(_spec(core))
+    asyncio.run(core.scheduler.tick())
+    assert job.row.status == "failed" and job.row.error.startswith("could not read model")
+    asyncio.run(core.scheduler.tick())
+    assert len(reads) == 1

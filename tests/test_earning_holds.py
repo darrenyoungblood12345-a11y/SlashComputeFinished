@@ -12,6 +12,8 @@ import asyncio
 import itertools
 import secrets
 import sqlite3
+import threading
+import time
 from contextlib import closing
 
 import mlx.core as mx
@@ -1054,3 +1056,193 @@ async def test_checkpoints_from_before_the_upgrade_are_distrusted_from_the_rejec
         assert _checkpoint_steps(pool) == [5, 10, 15] and not job.current.closed
         assert job.row.last_checkpoint_step == 15
         assert _checkpoint_rows(pool)[10].epoch is None             # nothing was made up for it
+# --------------------------------------------------------------------------- replays after a restart
+
+
+def _restart_cold(pool, tmp_path):
+    """The coordinator stops and starts again on the same data, its jobs' model shapes
+    forgotten as a real restart forgets them (``_restart`` above carries the shape over); ``pool``
+    follows it."""
+    pool.core = Coordinator(_config(tmp_path))
+    pool.job = pool.core.jobs[pool.job.id]
+    return pool.core
+
+
+async def _checker_back(pool):
+    """The checker reconnects, and its canary has just passed."""
+    node = await pool.join("checker", pool.other_token)
+    node.last_canary = time.monotonic()
+
+
+async def _shape_read(pool):
+    """Wait until the restarted coordinator has finished reading the job's model again."""
+    await asyncio.wait_for(asyncio.shield(pool.job.profile_read), 10)
+
+
+def _complete(pool):
+    pool.end_epoch()
+    pool.job.row.status, pool.job.row.finished_at = "completed", now()
+    pool.core.db.save(pool.job.row)
+    pool.core.credits.settle_job(pool.job.id)
+
+
+async def test_a_finished_jobs_replay_is_still_checked_after_a_restart(pool, tmp_path):
+    """A restart forgets every job's model shape, and only the scheduler read it again, for the
+    job it was about to start. The saved replay of a finished job was dropped as "metadata
+    missing" as soon as a Mac could check it, and the step it sampled was not paid."""
+    await pool.step(1)
+    await pool.step(2)
+    vid = await pool.sample(2)
+    await pool.hand_over(vid, 2)
+    _complete(pool)
+    before = pool.book()
+
+    again = _restart_cold(pool, tmp_path)
+    await _checker_back(pool)
+    await again.verification.tick()
+    assert pool.status(vid) == "queued"                         # while its model is read again
+    await _shape_read(pool)
+    await pool.replay(vid, 2, agrees=True)
+    assert pool.status(vid) == "passed"
+    assert again.verification.settle_holds() == 1
+    assert again.credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert again.credits.open_holds() == []
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_replay_of_a_job_further_back_in_the_queue_is_checked_after_a_restart(
+        pool, tmp_path, tiny_model, tiny_dataset):
+    """The scheduler reads the model of the first job it can start and stops there, so a
+    recovering job behind it had no shape when a Mac came to check its replay."""
+    first = pool.core.submit(LoraFinetuneSpec(
+        model=str(tiny_model), dataset_path=str(tiny_dataset), steps=20, batch_size=2,
+        microbatches=1, lora_rank=4, min_stages=1))
+    first.row.submitted_at = pool.job.row.submitted_at - 60
+    pool.core.db.save(first.row)
+    await pool.step(1)
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    before = pool.book()
+
+    again = _restart_cold(pool, tmp_path)
+    await pool.join("worker", pool.host_token)
+    await again.scheduler.tick()                                # starts the first job on the worker
+    assert again.jobs[first.id].row.status == "starting"
+    assert pool.job.row.status == "recovering" and pool.job.profile is None
+    await _checker_back(pool)
+    await again.verification.tick()
+    assert pool.status(vid) == "queued"
+    await _shape_read(pool)
+    await pool.replay(vid, 1, agrees=True)
+    assert pool.status(vid) == "passed"
+    assert again.verification.settle_holds() == 1
+    assert again.credits.balance(pool.host.id) == pytest.approx(pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_replay_waits_while_its_jobs_model_is_read_again(pool, tmp_path, monkeypatch):
+    """The scheduler reads a model off the loop, which can take a while (from the Hub). A replay
+    of that job was dropped meanwhile; and the time the read takes is no time spent waiting
+    for a Mac, so it must not run the replay's wait out either."""
+    gate, reads = threading.Event(), []
+
+    def slow(model):
+        reads.append(model)
+        gate.wait(10)
+        return profile_model(model)
+
+    monkeypatch.setattr("slashcompute.coordinator.scheduler.profile_model", slow)
+    await pool.step(1)
+    await pool.step(2)
+    vid = await pool.sample(2)
+    await pool.hand_over(vid, 2)
+    before = pool.book()
+
+    again = _restart_cold(pool, tmp_path)
+    held = again.credits.pending_earnings(pool.host.id)
+    scheduling = asyncio.ensure_future(again.scheduler.tick())  # no Mac yet: it only reads
+    for _ in range(500):
+        if reads:
+            break
+        await asyncio.sleep(0.01)
+    assert reads
+    await _checker_back(pool)
+    again.cfg.verify_queue_timeout_s = 0.0
+    for _ in range(3):
+        await again.verification.tick()
+    assert pool.status(vid) == "queued"
+    assert again.credits.pending_earnings(pool.host.id) == pytest.approx(held)
+
+    # The read takes a minute, longer than a free Mac is waited for.
+    again.cfg.verify_queue_timeout_s = 30.0
+    with again.db.session() as s:
+        run = s.exec(select(StageRun).where(StageRun.job_id == pool.job.id)).one()
+        run.ended_at -= 60
+        s.add(run)
+        s.commit()
+    again.db.update(Verification, vid, created_at=now() - 60)
+    gate.set()
+    await asyncio.wait_for(scheduling, 10)
+    assert len(reads) == 1                                      # one read, shared
+    assert pool.job.row.status == "recovering"                  # the pool was empty when it looked
+    await pool.replay(vid, 2, agrees=True)
+    assert pool.status(vid) == "passed"
+    assert again.verification.settle_holds() == 1
+    assert again.credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_replay_whose_model_can_no_longer_be_read_ends_unchecked_once(
+        pool, tmp_path, monkeypatch):
+    def gone(model):
+        raise FileNotFoundError(f"{model}: no such folder")
+
+    monkeypatch.setattr("slashcompute.coordinator.scheduler.profile_model", gone)
+    await pool.step(1)
+    await pool.step(2)
+    vid = await pool.sample(2)
+    await pool.hand_over(vid, 2)
+    _complete(pool)
+    before = pool.book()
+
+    again = _restart_cold(pool, tmp_path)
+    await _checker_back(pool)
+    verification, ended = again.verification, []
+    no_verdict = verification._no_verdict
+
+    def counted(v, detail):
+        ended.append(detail)
+        no_verdict(v, detail)
+
+    monkeypatch.setattr(verification, "_no_verdict", counted)
+    await verification.tick()
+    await _shape_read(pool)
+    for _ in range(3):
+        await verification.tick()
+    row = again.db.get(Verification, vid)
+    assert row.status == "error" and row.detail.startswith("could not read model")
+    assert len(ended) == 1
+    assert pool.job.row.status == "completed"                   # a finished job stays finished
+    assert again.credits.open_holds() == []
+    assert again.credits.balance(pool.host.id) == pytest.approx(pool.cost)  # all but that step
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_step_billed_above_its_cost_is_still_caught_after_a_restart(pool, tmp_path):
+    core = pool.core
+    await pool.step(1, flops=core._max_step_flops(pool.job, pool.job.current, 0))
+    vid = await pool.sample(1)
+    await pool.hand_over(vid, 1)
+    before = pool.book()
+
+    again = _restart_cold(pool, tmp_path)
+    await _checker_back(pool)
+    await again.verification.tick()
+    await _shape_read(pool)
+    await pool.replay(vid, 1, agrees=True)
+    row = again.db.get(Verification, vid)
+    assert row.status == "failed" and row.detail.startswith("billed")
+    assert pool.spent() == pytest.approx(0.0)
+    assert pool.hold().status == "forfeited"
+    assert again.credits.lifetime_earned(pool.host.id) == 0.0
+    assert pool.book() == pytest.approx(before)

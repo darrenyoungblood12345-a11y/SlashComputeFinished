@@ -72,10 +72,18 @@ class JobRuntime:
     digests: dict[tuple[int, int], dict[int, tuple[str, str, str]]] = field(default_factory=dict)
     wait_reason: Optional[str] = None
     last_step_flops: Optional[float] = None
+    # The read of ``profile`` (Scheduler.read_profile) and when it ended well. A restart forgets
+    # the profile, and the scheduler and the job's replays then share one read of it.
+    profile_read: Optional[asyncio.Task] = None
+    profile_at: Optional[float] = None
 
     @property
     def id(self) -> str:
         return self.row.id
+
+    @property
+    def reading_profile(self) -> bool:
+        return self.profile_read is not None and not self.profile_read.done()
 
     @property
     def num_stages(self) -> int:
@@ -120,14 +128,33 @@ class Scheduler:
             log.info("job %s waiting: %s", job.id, reason)
         job.wait_reason = reason
 
+    def read_profile(self, job: JobRuntime) -> asyncio.Task:
+        """Start reading the job's model shape, or join the read under way: the scheduler and
+        the job's replays need it, and a restart forgets it for every job, finished ones too.
+        The task's result is why the read failed (None once ``job.profile`` is set); a failed
+        read is not tried again."""
+        if job.profile_read is None or job.profile_read.cancelled():
+            job.profile_read = asyncio.ensure_future(self._read_profile(job))
+        return job.profile_read
+
+    @staticmethod
+    async def _read_profile(job: JobRuntime) -> Optional[Exception]:
+        try:
+            # Off the loop: the first look at a model may download it from the Hub.
+            profile = await asyncio.to_thread(profile_model, job.spec.model)
+        except Exception as e:
+            return e
+        job.profile, job.profile_at = profile, now()
+        return None
+
     async def _load_profile(self, job: JobRuntime) -> bool:
         """Read the job's model shape once; fail a job no pool could ever run."""
         if job.profile is None:
-            try:
-                # Off the loop: the first look at a model may download it from the Hub.
-                job.profile = await asyncio.to_thread(profile_model, job.spec.model)
-            except Exception as e:
-                await self.core.fail_job(job, f"could not read model {job.spec.model!r}: {e}")
+            # Shielded: a scheduler tick that is stopped must not cancel a read the job's
+            # replays are waiting for too.
+            err = await asyncio.shield(self.read_profile(job))
+            if err is not None:
+                await self.core.fail_job(job, f"could not read model {job.spec.model!r}: {err}")
                 return False
             if not self._waiting(job):
                 return False  # cancelled while we looked

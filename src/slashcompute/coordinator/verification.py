@@ -270,7 +270,12 @@ class VerificationManager:
                     await self._not_delivered(v, "bundle not uploaded in time")
                 continue
             # Queued: the job's own Macs are busy while it runs, so the wait only counts from
-            # the end of its stage.
+            # the end of its stage. After a restart a replay cannot be sent before its job's
+            # model shape has been read again (_dispatch_replays): the time that takes is no
+            # time spent waiting for a Mac either.
+            job = self.core.jobs.get(v.job_id)
+            if job is not None and job.reading_profile:
+                continue
             key = (v.job_id, v.epoch, v.stage_idx)
             stopped = ended.get(key, v.created_at)
             if stopped is None and not self._epoch_live(v.job_id, v.epoch):
@@ -278,7 +283,10 @@ class VerificationManager:
                 # the wait never ran out, and the earnings it holds up were never settled.
                 self.core.recovery._close_stage_run(v.job_id, v.epoch, v.stage_idx, "epoch ended")
                 stopped = now()
-            if stopped is not None and now() - max(stopped, v.created_at) > cfg.verify_queue_timeout_s:
+            if stopped is None:
+                continue
+            known = job.profile_at if job is not None and job.profile_at else 0.0
+            if now() - max(stopped, v.created_at, known) > cfg.verify_queue_timeout_s:
                 self._no_verdict(v, "no other Mac became free to replay it")
 
     def _owner(self, node_id: str) -> Optional[str]:
@@ -385,8 +393,16 @@ class VerificationManager:
                 run = s.exec(select(StageRun).where(
                     StageRun.job_id == v.job_id, StageRun.epoch == v.epoch,
                     StageRun.stage_idx == v.stage_idx)).first()
-            if job is None or run is None or job.profile is None:
+            if job is None or run is None:
                 self._no_verdict(v, "job or stage metadata missing")
+                continue
+            if job.profile is None:
+                # A restart forgets every job's model shape (and the scheduler reads it only for
+                # the job it is about to start). Read it again; the replay stays queued meanwhile.
+                read = core.scheduler.read_profile(job)
+                if not read.done():
+                    continue
+                self._no_verdict(v, f"could not read model {job.spec.model!r}: {read.result()}")
                 continue
             verifier.verifying = v.id
             v.status, v.verifier_node_id = "running", verifier.node_id
