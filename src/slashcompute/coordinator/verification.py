@@ -48,7 +48,9 @@ its replay passed:
   Nobody is blamed, but the sampled step went unchecked, so it alone is not paid.
 * A node that ends its own epoch (its stage stops with an error, it leaves, its drain overruns)
   is not paid for the steps it billed after the job's last checkpoint: the next epoch runs them
-  again (Recovery._lost_steps).
+  again (Recovery._lost_steps). A stage stopped by the coordinator failing to store its
+  checkpoint has not ended it: the coordinator ends it first, blaming nobody
+  (Coordinator._checkpoint_not_stored).
 
 Where no other Mac could replay a node's steps (``can_check``: not on a pool of one Mac, nor on
 a public pool whose other Macs share its account), it is paid as it always was: its steps are

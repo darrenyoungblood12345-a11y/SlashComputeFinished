@@ -31,7 +31,7 @@ from slashcompute.common.protocol import (
 from slashcompute.common.reliable import is_sequenced
 from slashcompute.community.auth import Auth
 from slashcompute.community.credits import Credits
-from slashcompute.coordinator.checkpoints import CheckpointStore
+from slashcompute.coordinator.checkpoints import BadCheckpoint, CheckpointNotStored, CheckpointStore
 from slashcompute.coordinator.db import Checkpoint, Database, Job, Node, Rewind, StageRun, now
 from slashcompute.coordinator.ledger import Ledger
 from slashcompute.coordinator.recovery import Recovery
@@ -300,8 +300,13 @@ class Coordinator:
             # A recorded step is never merged again: it may be the file a resuming stage is
             # downloading right now (every stage re-uploads it on a drain just after a resume).
             fresh = step > job.row.last_checkpoint_step
-            merged = await self.off_loop(self.checkpoints.store_stage, job_id, epoch, step,
-                                         stage_idx, data, len(cur.plans), fresh)
+            try:
+                merged = await self.off_loop(self.checkpoints.store_stage, job_id, epoch, step,
+                                             stage_idx, data, len(cur.plans), fresh)
+            except BadCheckpoint:
+                raise   # its own file: refused to the stage that sent it, whose failure it is
+            except Exception as e:
+                raise await self._checkpoint_not_stored(job, cur, step, e) from e
             if job.current is not cur or cur.closed:
                 # Ended while it merged. A node that ended it itself has already lost its steps
                 # after the job's last checkpoint (Recovery._lost_steps, which cannot wait for
@@ -313,12 +318,33 @@ class Coordinator:
                     merged.unlink(missing_ok=True)
                 raise ValueError("unknown or stale job epoch")
             if merged is not None and step > job.row.last_checkpoint_step:
-                job.row.last_checkpoint_step = step
+                kept, job.row.last_checkpoint_step = job.row.last_checkpoint_step, step
                 # With what it is built on, and in one write with the job's resume point, which
                 # so always names a checkpoint on record.
-                self.db.save_all(job.row, Checkpoint(
-                    job_id=job_id, step=step, path=str(merged), epoch=epoch,
-                    parent_id=cur.resume_id, parent_step=cur.resume_step))
+                try:
+                    self.db.save_all(job.row, Checkpoint(
+                        job_id=job_id, step=step, path=str(merged), epoch=epoch,
+                        parent_id=cur.resume_id, parent_step=cur.resume_step))
+                except Exception as e:
+                    # Neither was written: the job resumes from the checkpoint it had.
+                    job.row.last_checkpoint_step = kept
+                    merged.unlink(missing_ok=True)
+                    raise await self._checkpoint_not_stored(job, cur, step, e) from e
+
+    async def _checkpoint_not_stored(self, job: JobRuntime, cur: EpochState, step: int,
+                                     error: Exception) -> CheckpointNotStored:
+        """The coordinator could not store, merge or record the checkpoint of ``step``: its disk
+        or its database failed, since every part was read as it came (check_part). No stage did
+        this, so the coordinator ends the epoch itself, blaming nobody, before the stage hears
+        of it: the stage's report that its upload failed then finds the epoch over and costs it
+        nothing. It counts as one of the job's recoveries, so a coordinator that can never store
+        a checkpoint still ends the job. Returns the error to answer the upload with."""
+        log.error("job %s epoch %d: could not store the checkpoint of step %d", job.id, cur.epoch,
+                  step, exc_info=error)
+        if job.current is cur and not cur.closed:
+            await self.recovery.abort_epoch(
+                job, f"the coordinator could not store the checkpoint of step {step}: {error}")
+        return CheckpointNotStored(f"could not store the checkpoint of step {step}")
 
     def checkpoint_on_record(self, job_id: str, step: int) -> Optional[int]:
         """The id of the checkpoint recorded for ``step``: what an epoch resuming from that step

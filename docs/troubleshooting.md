@@ -234,6 +234,14 @@ checkpoint is paid as usual, and the Mac is not treated as a cheat. A checkpoint
 when the epoch ends is not kept: the job resumes from the one before it, and that is the checkpoint
 meant here. On a pool where no other Mac could check it, it is paid for them as before.
 
+A stage that stops because the coordinator could not store its checkpoint (the coordinator's own
+disk or database failed; its log says `could not store the checkpoint of step N`) did not end the
+epoch itself: the coordinator ends it first, no Mac loses its pay, and the job resumes from its
+last checkpoint and is charged for the steps it runs again. That counts as one of the job's
+`SLASHCOMPUTE_MAX_RECOVERIES` (20) retries, so a coordinator that can never store one still ends
+the job. A checkpoint file the coordinator cannot read is refused (HTTP 400) to the Mac that sent
+it, and its stage then fails as its own.
+
 The coordinator samples a step when it reads the step's report. An agent keeps what a replay
 needs for every step from then until the coordinator has acknowledged that report, and for a
 sampled step until it is handed over: however many steps a reconnect takes, across a new

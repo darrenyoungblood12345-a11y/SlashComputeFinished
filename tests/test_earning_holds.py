@@ -1136,6 +1136,8 @@ def plain_merge(monkeypatch):
     """A merged checkpoint is its stages' uploads joined, so whose file it is can be read back."""
     monkeypatch.setattr("slashcompute.coordinator.checkpoints.merge_checkpoints",
                         lambda parts, out: out.write_bytes(b"".join(p.read_bytes() for p in parts)))
+    monkeypatch.setattr("slashcompute.coordinator.checkpoints.check_part", lambda data: None,
+                        raising=False)
 
 
 async def _upload(pool, step) -> bytes:
@@ -2401,4 +2403,95 @@ async def test_a_checkpoint_recorded_before_its_node_ends_the_epoch_is_kept_and_
     retry = await _retry(pool)
     assert retry.resume_step == 10 and _checkpoint_steps(pool) == [5, 10]
     assert pool.spent() == pytest.approx(10 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+# --------------------------------------------------------------------------- coordinator-checkpoint-error-forfeits-contributor-credit-51ec
+# Scan finding coordinator-checkpoint-error-forfeits-contributor-credit-51ec: the coordinator could
+# not store a checkpoint (its disk was full, say) and answered the upload with a 500. The worker
+# reports any failed upload as its stage failing, and the coordinator took that as the node ending
+# its own epoch: its steps after the job's last checkpoint went back to the job.
+
+
+def _coordinator_fails(pool, monkeypatch, where):
+    """From now on the coordinator's own disk or database fails ``where`` in every upload."""
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    def locked(*rows):
+        raise RuntimeError("database is locked")
+
+    if where == "at the record":
+        monkeypatch.setattr(pool.core.db, "save_all", locked)
+        return
+    name = "_write_atomic" if where == "storing the upload" else "merge_checkpoints"
+    monkeypatch.setattr(f"slashcompute.coordinator.checkpoints.{name}", full)
+
+
+@pytest.mark.parametrize("where", ["storing the upload", "in the merge", "at the record"])
+async def test_a_checkpoint_the_coordinator_cannot_store_costs_its_node_nothing(
+        pool, plain_merge, monkeypatch, where):
+    core, job, credits = pool.core, pool.job, pool.core.credits
+    before = pool.book()
+    core.registry.get("worker").assignment = Assignment(job.id, 1, 0)
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _coordinator_fails(pool, monkeypatch, where)
+    with pytest.raises(Exception):
+        await _upload(pool, 10)                                 # answered with a 500
+    await _fails_itself(pool, 1, 10)                            # as the worker reports any failed upload
+
+    assert pool.spent() == pytest.approx(10 * pool.cost)        # nothing went back to the job
+    assert job.current.closed and job.row.status == "recovering" and job.row.recoveries == 1
+    assert "could not store the checkpoint of step 10" in job.row.error
+    assert job.row.last_checkpoint_step == 5 and core.db.get(Job, job.id).last_checkpoint_step == 5
+    assert _checkpoint_steps(pool) == [5]
+    assert not core.checkpoints.merged_path(job.id, 10).exists()
+    assert core.registry.get("worker").canary_passed is True    # no strike either
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(10 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_coordinator_that_can_never_store_a_checkpoint_still_ends_the_job(
+        pool, plain_merge, monkeypatch):
+    """Each epoch it ends that way is one of the job's recoveries, as any failed epoch is, so the
+    job does not retry for ever; and nobody is blamed for any of them."""
+    core, job = pool.core, pool.job
+    core.cfg.max_recoveries = 3
+    before = pool.book()
+    _coordinator_fails(pool, monkeypatch, "in the merge")
+    epoch, billed = 1, 0
+    while True:
+        for step in range(1, 6):
+            await _report(pool, epoch, step)
+            billed += 1
+        with pytest.raises(Exception):
+            await _upload(pool, 5)
+        await _fails_itself(pool, epoch, 5)
+        if job.row.status == "failed" or epoch > core.cfg.max_recoveries:
+            break
+        epoch = _next_epoch(pool)
+    assert job.row.status == "failed" and "too many recoveries" in job.row.error
+    assert epoch == core.cfg.max_recoveries + 1
+    assert pool.spent() == pytest.approx(billed * pool.cost)    # every step it ran, paid once
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_checkpoint_file_that_cannot_be_read_is_the_failure_of_the_node_that_sent_it(pool):
+    """Refused to it as it comes, so its stage fails as its own, and it is the one that ended the
+    epoch; before, the merge failed on it, on whichever stage's upload completed the step."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    with pytest.raises(ValueError, match="not a checkpoint file"):
+        await _upload(pool, 10)
+    assert not job.current.closed and job.row.last_checkpoint_step == 5
+    await _fails_itself(pool, 1, 10)
+    retry = await _retry(pool)
+    assert retry.resume_step == 5
+    assert pool.spent() == pytest.approx(5 * pool.cost)         # 6 to 10 are run again
     assert pool.book() == pytest.approx(before)
