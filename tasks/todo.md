@@ -477,3 +477,57 @@ Plan: /Users/darren/.claude/plans/great-this-project-is-cheerful-koala.md. Basel
   models reported before all parts arrive. Nodes now rescan their model folders when they change.
 - Not done here: whole-Mac Stop serving still kills the reply in progress (only the toast was fixed; a
   separate task was suggested); llama.cpp's RPC tensor cache is not cleared by Remove (documented).
+
+# Hermes scan of 2026-12-01: the 8 open findings (2026-12-02, branch fix/hermes-scan-bugs-8)
+
+The scanner re-lists an open finding without rewriting its text, so each was checked against `63760dd` first:
+four were fully present, three partly fixed by earlier PRs with a specific gap left, one already fixed except for
+a crash window. One worker per finding in its own worktree; reviewed, proof re-run and squashed to one commit each.
+Baseline on `63760dd`: 774 passed.
+
+- [x] 4 `replay-refunds-already-forfeited-step-e8c2` (1b1f808): earnings held step by step (`held_steps`); a check
+      without a verdict takes back its own step once; open holds rebuilt at the first start
+- [x] 7 `late-replay-drops-independent-checkpoints-3f90` (ddf678e): checkpoints record epoch and parent; a rejection
+      drops only what rests on the rejected step
+- [x] 6 `restart-discards-completed-job-replays-6d92` (987c8f9): a replay queued before a restart reads the model
+      profile when it needs it and stays queued until then
+- [x] 5 `replay-transfer-failure-erases-earnings-b83f` (4fc834e): the bundle upload is retried for as long as the
+      coordinator waits (`VerifyFetch.wait_s`); "unreachable" is told apart from "not held"
+- [x] 8 `stale-catalog-can-delete-model-from-wrong-pool-6376` (a1755ba): pools have an identity; model changes name
+      the pool, copy and status they were pressed on and are refused (409) when the list is out of date; the shell sends
+      a change only to the address its list was read from (`X-Compute-List-From`, labelled from
+      `X-Compute-Read-From`), which also protects older pools
+- [x] 2 `recovery-reuses-rejected-checkpoint-c8b0` (fccdb5b): the rewind is written with the verdict (`rewinds`)
+      and applied before any epoch starts
+- [x] 1 `fabricated-training-flop-payout-0003` (4ab5284): a step is billed by what its rows cost; one sampled step
+      per node and epoch where another Mac can check; strikes count across a job's epochs; a node that ends its
+      own epoch is not paid for the steps after the last checkpoint
+- [x] 3 `evicted-bundles-forfeit-honest-earnings-c6e7` (37f91a3): no cap on kept steps, memory when the disk is
+      full, a stdin thread in the worker, the fetch wait starts at the agent's acknowledgement, a Mac back after
+      its reconnect window is asked again
+- [x] Docs: `verification.py` module docstring, the payout table in `docs/troubleshooting.md`, README step 5
+- [x] Full suite on the merged branch; `~/.slashcompute` listed before and after
+- [x] 8 in a real browser, before and after, on scratch pools with their own homes and ports (never the real app)
+
+## Review (2026-12-02)
+
+- 8 commits on `fix/hermes-scan-bugs-8`, one per finding. Full suite on `37f91a3`: 890 passed, 0 failed (774 on
+  `63760dd`). `~/.slashcompute` was listed before and after every run and never changed.
+- Every fix has regression tests that fail on its base commit; the proof was run again for each branch at merge
+  (8, 11, 5, 7, 12, 13, 11 and 16 failing tests for 4, 7, 6, 5, 8, 2, 1 and 3).
+- Six of the eight met in `coordinator/verification.py`. Three joins were made by hand: `_not_delivered` (2 decides
+  the strike before the verdict so the rewind is written with it; 1 counts strikes across a job's epochs); the
+  detail of a refusal after a node left (1 reads it, 3 writes it: one constant, `LEFT_DETAIL`); two test helpers
+  both named `_restart` (6's was renamed, 7's hid the bug 6 fixes).
+- The bundle file of 3 is written without MLX. A test that reads every accepted type back with MLX found two
+  defects in the first version (a float64 entry MLX cannot read, a scalar saved with shape `(1,)`).
+- 8 was checked in a real browser three times, before and after, by a checker that had not written it. It found
+  two holes no test had: a change pressed on a stale list reached a pool on an older /compute, which ignores
+  `seen`; and a list read from one pool could be labelled with another pool's address. Both are fixed in the
+  commit of 8 (the shell refuses, and the list is labelled from the read) and were replayed.
+- Not done here: no run on real hardware. Known gaps are in the PR text; the main ones: an older pool that takes
+  over the same address while a Remove question is open still deletes by name; a bundle lost after its report
+  was read still costs a refusal; a Stop before the drawn step is paid unsampled.
+- Noticed, not fixed: chain-check failures have no consequence; the terms text is not cleared on a pool change;
+  `on_checkpoint_upload` accepts a step the stage never reported; `tests/test_transport.py` now and then leaves a
+  connection for the garbage collector (a warning under the next test).
