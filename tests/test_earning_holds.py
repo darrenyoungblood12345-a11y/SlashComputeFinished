@@ -1136,6 +1136,8 @@ def plain_merge(monkeypatch):
     """A merged checkpoint is its stages' uploads joined, so whose file it is can be read back."""
     monkeypatch.setattr("slashcompute.coordinator.checkpoints.merge_checkpoints",
                         lambda parts, out: out.write_bytes(b"".join(p.read_bytes() for p in parts)))
+    monkeypatch.setattr("slashcompute.coordinator.checkpoints.check_part", lambda data: None,
+                        raising=False)
 
 
 async def _upload(pool, step) -> bytes:
@@ -2274,4 +2276,430 @@ async def test_an_honest_node_that_crashes_once_loses_only_the_steps_after_the_c
     with core.db.session() as s:
         assert not s.exec(select(Verification).where(Verification.status.in_(
             ["failed", "refused"]))).all()
+    assert pool.book() == pytest.approx(before)
+
+
+# --------------------------------------------------------------------------- checkpoint-abort-forfeits-retained-work-51ec
+# Scan finding checkpoint-abort-forfeits-retained-work-51ec: a node ended its epoch while the
+# epoch's checkpoint was being merged. Its steps after the job's last checkpoint went back to the
+# job, and then the merge moved the job on to the new checkpoint anyway, so the retry resumed from
+# it: the job kept steps nobody was paid for.
+
+
+@pytest.fixture
+def held_merge(monkeypatch, plain_merge):
+    """A merge (plain_merge's) waits in the coordinator's worker thread until it is let go, so
+    the loop does other things while an upload awaits it."""
+    started, go = threading.Event(), threading.Event()
+
+    def merge(parts, out):
+        started.set()
+        assert go.wait(10)
+        out.write_bytes(b"".join(p.read_bytes() for p in parts))
+
+    monkeypatch.setattr("slashcompute.coordinator.checkpoints.merge_checkpoints", merge)
+    return started, go
+
+
+async def _while_merging(pool, held, step, *meanwhile):
+    """The epoch running uploads its checkpoint of ``step``, and ``meanwhile`` run on the loop,
+    in order, while the coordinator merges it. Returns the error the upload was refused with
+    (None if it was taken)."""
+    started, go = held
+    upload = asyncio.ensure_future(_upload(pool, step))
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+        for then in meanwhile:
+            await then()
+    finally:
+        go.set()
+    try:
+        await upload
+    except ValueError as e:
+        return e
+    return None
+
+
+def _node_ends_it(pool, how):
+    """The worker ends epoch 1 itself, one of the ways that costs it its steps after the job's
+    last checkpoint."""
+    core = pool.core
+
+    async def drain_overruns():
+        node = core.registry.get("worker")
+        node.draining, node.drain_deadline = True, time.monotonic() - 1
+        await core.recovery.tick()
+
+    async def leaves():
+        await core.recovery.on_node_lost("worker", "heartbeat timeout")
+
+    async def fails():
+        await _fails_itself(pool, 1, 10)
+
+    return {"its drain overran": drain_overruns, "it left": leaves, "its stage failed": fails}[how]
+
+
+@pytest.mark.parametrize("how", ["its drain overran", "it left", "its stage failed"])
+async def test_a_checkpoint_still_merging_when_its_node_ends_the_epoch_is_not_kept(
+        pool, held_merge, how):
+    core, job = pool.core, pool.job
+    before = pool.book()
+    core.registry.get("worker").assignment = Assignment(job.id, 1, 0)
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    refused = await _while_merging(pool, held_merge, 10, _node_ends_it(pool, how))
+
+    retry = await _retry(pool)
+    # Steps 6 to 10 went back to the job, which runs them again: it pays for what it keeps.
+    assert retry.resume_step == 5
+    assert pool.spent() == pytest.approx(retry.resume_step * pool.cost)
+    assert isinstance(refused, ValueError)
+    assert job.row.last_checkpoint_step == 5 and core.db.get(Job, job.id).last_checkpoint_step == 5
+    assert _checkpoint_steps(pool) == [5]
+    assert not core.checkpoints.merged_path(job.id, 10).exists()
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_retry_that_starts_while_the_old_epoch_merges_keeps_its_own_checkpoint(
+        pool, held_merge):
+    """The other order: the retry started from the checkpoint of step 5 before the old epoch's
+    merge of step 10 was done. The job's resume point then jumped to step 10 under the retry,
+    and the retry's own upload of step 10 was not merged, as a recorded step never is again."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    retries = []
+
+    async def retry():
+        retries.append(await _retry(pool))
+
+    refused = await _while_merging(pool, held_merge, 10, _node_ends_it(pool, "its stage failed"),
+                                   retry)
+    [asg] = retries
+    assert asg.resume_step == 5
+    ours = await _upload(pool, 10)                              # the retry's own, of the same step
+    assert core.checkpoints.merged_path(job.id, 10).read_bytes() == ours
+    record = _checkpoint_rows(pool)[10]
+    assert (record.epoch, record.parent_step) == (asg.epoch, 5)
+    assert job.row.last_checkpoint_step == 10
+    assert isinstance(refused, ValueError)
+    assert pool.spent() == pytest.approx(5 * pool.cost)         # 6 to 10 went back to the job
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_checkpoint_recorded_before_its_node_ends_the_epoch_is_kept_and_paid(
+        pool, plain_merge):
+    """Recorded first, it is what the epoch ended at: the node loses nothing up to it."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    await _upload(pool, 10)
+    await _fails_itself(pool, 1, 10)
+    retry = await _retry(pool)
+    assert retry.resume_step == 10 and _checkpoint_steps(pool) == [5, 10]
+    assert pool.spent() == pytest.approx(10 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+# --------------------------------------------------------------------------- coordinator-checkpoint-error-forfeits-contributor-credit-51ec
+# Scan finding coordinator-checkpoint-error-forfeits-contributor-credit-51ec: the coordinator could
+# not store a checkpoint (its disk was full, say) and answered the upload with a 500. The worker
+# reports any failed upload as its stage failing, and the coordinator took that as the node ending
+# its own epoch: its steps after the job's last checkpoint went back to the job.
+
+
+def _coordinator_fails(pool, monkeypatch, where):
+    """From now on the coordinator's own disk or database fails ``where`` in every upload."""
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    def locked(*rows):
+        raise RuntimeError("database is locked")
+
+    if where == "at the record":
+        monkeypatch.setattr(pool.core.db, "save_all", locked)
+        return
+    name = "_write_atomic" if where == "storing the upload" else "merge_checkpoints"
+    monkeypatch.setattr(f"slashcompute.coordinator.checkpoints.{name}", full)
+
+
+@pytest.mark.parametrize("where", ["storing the upload", "in the merge", "at the record"])
+async def test_a_checkpoint_the_coordinator_cannot_store_costs_its_node_nothing(
+        pool, plain_merge, monkeypatch, where):
+    core, job, credits = pool.core, pool.job, pool.core.credits
+    before = pool.book()
+    core.registry.get("worker").assignment = Assignment(job.id, 1, 0)
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    _coordinator_fails(pool, monkeypatch, where)
+    with pytest.raises(Exception):
+        await _upload(pool, 10)                                 # answered with a 500
+    await _fails_itself(pool, 1, 10)                            # as the worker reports any failed upload
+
+    assert pool.spent() == pytest.approx(10 * pool.cost)        # nothing went back to the job
+    assert job.current.closed and job.row.status == "recovering" and job.row.recoveries == 1
+    assert "could not store the checkpoint of step 10" in job.row.error
+    assert job.row.last_checkpoint_step == 5 and core.db.get(Job, job.id).last_checkpoint_step == 5
+    assert _checkpoint_steps(pool) == [5]
+    assert not core.checkpoints.merged_path(job.id, 10).exists()
+    assert core.registry.get("worker").canary_passed is True    # no strike either
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(10 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_coordinator_that_can_never_store_a_checkpoint_still_ends_the_job(
+        pool, plain_merge, monkeypatch):
+    """Each epoch it ends that way is one of the job's recoveries, as any failed epoch is, so the
+    job does not retry for ever; and nobody is blamed for any of them."""
+    core, job = pool.core, pool.job
+    core.cfg.max_recoveries = 3
+    before = pool.book()
+    _coordinator_fails(pool, monkeypatch, "in the merge")
+    epoch, billed = 1, 0
+    while True:
+        for step in range(1, 6):
+            await _report(pool, epoch, step)
+            billed += 1
+        with pytest.raises(Exception):
+            await _upload(pool, 5)
+        await _fails_itself(pool, epoch, 5)
+        if job.row.status == "failed" or epoch > core.cfg.max_recoveries:
+            break
+        epoch = _next_epoch(pool)
+    assert job.row.status == "failed" and "too many recoveries" in job.row.error
+    assert epoch == core.cfg.max_recoveries + 1
+    assert pool.spent() == pytest.approx(billed * pool.cost)    # every step it ran, paid once
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_checkpoint_file_that_cannot_be_read_is_the_failure_of_the_node_that_sent_it(pool):
+    """Refused to it as it comes, so its stage fails as its own, and it is the one that ended the
+    epoch; before, the merge failed on it, on whichever stage's upload completed the step."""
+    core, job = pool.core, pool.job
+    before = pool.book()
+    for step in range(1, 11):
+        await pool.step(step)
+    _checkpoint(pool, 5)
+    with pytest.raises(ValueError, match="not a checkpoint file"):
+        await _upload(pool, 10)
+    assert not job.current.closed and job.row.last_checkpoint_step == 5
+    await _fails_itself(pool, 1, 10)
+    retry = await _retry(pool)
+    assert retry.resume_step == 5
+    assert pool.spent() == pytest.approx(5 * pool.cost)         # 6 to 10 are run again
+    assert pool.book() == pytest.approx(before)
+
+
+# --------------------------------------------------------------------------- replay-transfer-failure-erases-earnings-b83f
+# Scan finding replay-transfer-failure-erases-earnings-b83f: a bundle upload answered with a server
+# error was tried once and reported without a kind, which the coordinator takes as the step kept
+# back: everything held for the epoch so far, and a strike. That included the coordinator's own
+# disk failing while it stored the bundle (a 500), and a proxy's 502, 503 or 504.
+
+
+async def _pool_with_its_app(tmp_path, tiny_model, tiny_dataset):
+    """The ``pool`` fixture's pool, on the coordinator of an app, and a client of that app that
+    gets its answers as an agent would (a 500 for an error, not the exception)."""
+    app = create_app(_config(tmp_path))
+    p = Pool(app.state.core, tiny_model, tiny_dataset)
+    await p.join("worker", p.host_token)
+    await p.join("checker", p.other_token)
+    await p.core.read_rows(p.job)
+    return p, TestClient(app, raise_server_exceptions=False)
+
+
+class _ThroughTheApp:
+    """The coordinator's bundle upload as the worker's agent reaches it: through the app."""
+
+    def __init__(self, client):
+        self.client, self.answers = client, []
+
+    def put_bytes(self, path, data, params=None, timeout=None):
+        r = self.client.post(path, content=data)
+        self.answers.append(r.status_code)
+        r.raise_for_status()
+
+
+def _coordinators_disk_fails(pool, monkeypatch, times=None):
+    """The coordinator's disk fails the next ``times`` bundles it writes (None: every one), the
+    way a full one does: with part of the file written."""
+    from pathlib import Path
+
+    root, write, failed = pool.core.cfg.coordinator_dir / "verify", Path.write_bytes, []
+
+    def write_bytes(path, data):
+        if root not in path.parents or (times is not None and len(failed) >= times):
+            return write(path, data)
+        failed.append(path)
+        write(path, data[:len(data) // 2])
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+
+
+async def test_a_bundle_the_coordinator_could_not_store_at_first_is_sent_again_and_paid(
+        tmp_path, tiny_model, tiny_dataset, monkeypatch):
+    pool, client = await _pool_with_its_app(tmp_path, tiny_model, tiny_dataset)
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    _coordinators_disk_fails(pool, monkeypatch, times=2)
+    endpoint = _ThroughTheApp(client)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.answers == [503, 503, 200] and pool.status(vid) == "queued"
+    assert [p.name for p in core.verification.dir(vid).iterdir()] == ["bundle.safetensors"]
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_a_coordinator_that_can_never_store_the_bundle_blames_nobody_for_it(
+        tmp_path, tiny_model, tiny_dataset, monkeypatch):
+    """Its own disk, so the Mac is not taken for keeping the step back: the step goes unchecked
+    and is not paid, as when no Mac can replay it, and the rest of the epoch is."""
+    pool, client = await _pool_with_its_app(tmp_path, tiny_model, tiny_dataset)
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    core.cfg.verify_fetch_timeout_s = 1.0                       # what the agent is told it has
+    _coordinators_disk_fails(pool, monkeypatch)
+    endpoint = _ThroughTheApp(client)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    # Every try met the coordinator's 503. How many fit into that second is the machine's affair
+    # (the test above counts the tries, with no limit on their time).
+    assert endpoint.answers and set(endpoint.answers) == {503}
+    assert pool.status(vid) == "fetching"
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert not any(core.verification.dir(vid).iterdir())        # nothing half written is kept
+
+    core.cfg.verify_fetch_timeout_s = 0.0                       # the coordinator's wait runs out
+    await core.verification.tick()
+    row = core.db.get(Verification, vid)
+    assert row.status == "error" and "could not store" in row.detail
+    assert pool.spent() == pytest.approx(2 * pool.cost)         # the unchecked step alone went back
+    assert core.registry.get("worker").canary_passed is True and not pool.job.current.closed
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+@pytest.mark.parametrize("answer", ["the coordinator could not store it", "it was turned down"])
+async def test_an_older_agents_plain_error_costs_what_the_coordinator_saw_of_the_upload(
+        tmp_path, tiny_model, tiny_dataset, monkeypatch, caplog, answer):
+    """An older agent tries once and reports any HTTP error without a kind. After the coordinator
+    could not store the bundle that is no refusal; after an answer that turned it down (a 413, a
+    proxy's, which the coordinator never saw) it still is, as before."""
+    pool, client = await _pool_with_its_app(tmp_path, tiny_model, tiny_dataset)
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    vid = await pool.sample(2)
+    if answer == "the coordinator could not store it":
+        _coordinators_disk_fails(pool, monkeypatch)
+        assert client.post(f"/verify/{vid}/bundle", content=b"bundle").status_code == 503
+        assert f"verification {vid[:8]}: could not store the bundle" in caplog.text
+    await _cannot_upload(pool, vid, 2, kind=None)              # what an older agent says to either
+    if answer == "it was turned down":
+        assert pool.status(vid) == "refused"
+        assert pool.spent() == pytest.approx(0.0) and credits.pending_earnings(pool.host.id) == 0.0
+        assert pool.book() == pytest.approx(before)
+        return
+    assert pool.status(vid) == "fetching"
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(3 * pool.cost)
+    _longest_wait_over(core)
+    await core.verification.tick()
+    assert pool.status(vid) == "error"
+    assert pool.spent() == pytest.approx(2 * pool.cost)
+    assert core.registry.get("worker").canary_passed is True
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(2 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+class _AnsweredOnTheWay:
+    """A bundle upload that the first ``failures`` tries find answered with ``status`` before the
+    coordinator stores anything: a proxy's 502, 503 or 504, a 429, or the 500 of a coordinator
+    from before this fix, which did not record its disk failing."""
+
+    def __init__(self, pool, status, failures):
+        self.pool, self.status, self.failures, self.calls = pool, status, failures, 0
+
+    def put_bytes(self, path, data, params=None, timeout=None):
+        self.calls += 1
+        if self.calls <= self.failures:
+            req = httpx.Request("POST", "http://coordinator" + path)
+            httpx.Response(self.status, request=req).raise_for_status()
+        self.pool.core.verification.store_bundle(path.split("/")[2], data)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 429])
+async def test_a_server_error_on_the_way_is_tried_again_and_nothing_is_lost(
+        pool, tmp_path, monkeypatch, status):
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    endpoint = _AnsweredOnTheWay(pool, status, failures=2)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.calls == 3 and pool.status(vid) == "queued"
+    await pool.replay(vid, 2)
+    pool.end_epoch()
+    assert core.verification.settle_holds() == 1
+    assert credits.balance(pool.host.id) == pytest.approx(3 * pool.cost)
+    assert pool.book() == pytest.approx(before)
+
+
+@pytest.mark.parametrize("status", [502, 500])
+async def test_a_server_error_on_the_way_that_lasts_costs_what_an_upload_that_never_connects_costs(
+        pool, tmp_path, monkeypatch, status):
+    """No record of it here (a proxy's error, or an older coordinator's disk), so it is waited
+    for and then counts as a step not handed over, exactly as when the upload cannot connect: an
+    error the coordinator did not see is no excuse. The new agent says "unreachable", which an
+    older coordinator reads the same way; before, it said nothing and lost the same at once."""
+    core, credits = pool.core, pool.core.credits
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    core.cfg.verify_fetch_timeout_s = 0.4
+    endpoint = _AnsweredOnTheWay(pool, status, failures=1000)
+    vid = await _asked(pool, _worker_agent(pool, tmp_path, monkeypatch, endpoint), 2)
+    assert endpoint.calls > 1 and pool.status(vid) == "fetching"
+    assert credits.pending_earnings(pool.host.id) == pytest.approx(3 * pool.cost)
+    core.cfg.verify_fetch_timeout_s = 0.0
+    await core.verification.tick()
+    assert pool.status(vid) == "refused"
+    assert pool.spent() == pytest.approx(0.0) and credits.pending_earnings(pool.host.id) == 0.0
+    assert core.registry.get("worker").canary_passed is True    # one step kept back, as before
+    assert pool.book() == pytest.approx(before)
+
+
+async def test_once_the_bundle_is_stored_a_report_that_it_failed_is_a_refusal_again(
+        tmp_path, tiny_model, tiny_dataset, monkeypatch):
+    """What excuses a report is the coordinator's own failure, and only while it lasts: a node
+    whose bundle got stored after all cannot use that failure to say it was not."""
+    pool, client = await _pool_with_its_app(tmp_path, tiny_model, tiny_dataset)
+    before = pool.book()
+    for step in (1, 2, 3):
+        await pool.step(step)
+    vid = await pool.sample(2)
+    _coordinators_disk_fails(pool, monkeypatch, times=1)
+    assert client.post(f"/verify/{vid}/bundle", content=b"bundle").status_code == 503
+    assert client.post(f"/verify/{vid}/bundle", content=b"bundle").status_code == 200
+    await _cannot_upload(pool, vid, 2, kind=None)
+    assert pool.status(vid) == "refused"
+    assert pool.spent() == pytest.approx(0.0)
     assert pool.book() == pytest.approx(before)

@@ -31,7 +31,7 @@ from slashcompute.common.protocol import (
 from slashcompute.common.reliable import is_sequenced
 from slashcompute.community.auth import Auth
 from slashcompute.community.credits import Credits
-from slashcompute.coordinator.checkpoints import CheckpointStore
+from slashcompute.coordinator.checkpoints import BadCheckpoint, CheckpointNotStored, CheckpointStore
 from slashcompute.coordinator.db import Checkpoint, Database, Job, Node, Rewind, StageRun, now
 from slashcompute.coordinator.ledger import Ledger
 from slashcompute.coordinator.recovery import Recovery
@@ -49,6 +49,10 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 MAX_DATASET_BYTES = 32 * 1024 * 1024
+# How long after a failed read of a job's rows (see read_rows) they are read again, when a step
+# needs them: an error that has passed costs the job no more than this at the most a step can
+# cost, and a dataset that can never be read is not read again with every step.
+ROWS_RETRY_S = 60.0
 
 
 def safe_dataset_source(raw: str, *, max_bytes: int = MAX_DATASET_BYTES) -> Path:
@@ -110,10 +114,11 @@ class Coordinator:
         self.verification = VerificationManager(self)
         self.jobs: dict[str, JobRuntime] = {}
         self._checkpoint_locks: dict[str, asyncio.Lock] = {}
-        # job id -> how many tokens each row of its dataset has (None: it could not be read),
-        # and the reads under way. See read_rows.
-        self._rows: dict[str, Optional[np.ndarray]] = {}
+        # job id -> how many tokens each row of its dataset has, the reads under way, and when
+        # the last read failed. See read_rows.
+        self._rows: dict[str, np.ndarray] = {}
         self._row_reads: dict[str, asyncio.Task] = {}
+        self._row_read_failed: dict[str, float] = {}
         self._tasks: list[asyncio.Task] = []
         # MLX must not be driven from several threads at once, so all of the coordinator's
         # tensor and file work shares one thread.
@@ -300,15 +305,51 @@ class Coordinator:
             # A recorded step is never merged again: it may be the file a resuming stage is
             # downloading right now (every stage re-uploads it on a drain just after a resume).
             fresh = step > job.row.last_checkpoint_step
-            merged = await self.off_loop(self.checkpoints.store_stage, job_id, epoch, step,
-                                         stage_idx, data, len(cur.plans), fresh)
+            try:
+                merged = await self.off_loop(self.checkpoints.store_stage, job_id, epoch, step,
+                                             stage_idx, data, len(cur.plans), fresh)
+            except BadCheckpoint:
+                raise   # its own file: refused to the stage that sent it, whose failure it is
+            except Exception as e:
+                raise await self._checkpoint_not_stored(job, cur, step, e) from e
+            if job.current is not cur or cur.closed:
+                # Ended while it merged. A node that ended it itself has already lost its steps
+                # after the job's last checkpoint (Recovery._lost_steps, which cannot wait for
+                # this lock: distrust_from holds it when it ends an epoch), and a retry may
+                # already run from that checkpoint. So the job keeps that one: this merge is
+                # dropped, file and all (the step has no record, so nobody can be reading it),
+                # and a later epoch's upload of the step merges its own.
+                if merged is not None:
+                    merged.unlink(missing_ok=True)
+                raise ValueError("unknown or stale job epoch")
             if merged is not None and step > job.row.last_checkpoint_step:
-                job.row.last_checkpoint_step = step
+                kept, job.row.last_checkpoint_step = job.row.last_checkpoint_step, step
                 # With what it is built on, and in one write with the job's resume point, which
                 # so always names a checkpoint on record.
-                self.db.save_all(job.row, Checkpoint(
-                    job_id=job_id, step=step, path=str(merged), epoch=epoch,
-                    parent_id=cur.resume_id, parent_step=cur.resume_step))
+                try:
+                    self.db.save_all(job.row, Checkpoint(
+                        job_id=job_id, step=step, path=str(merged), epoch=epoch,
+                        parent_id=cur.resume_id, parent_step=cur.resume_step))
+                except Exception as e:
+                    # Neither was written: the job resumes from the checkpoint it had.
+                    job.row.last_checkpoint_step = kept
+                    merged.unlink(missing_ok=True)
+                    raise await self._checkpoint_not_stored(job, cur, step, e) from e
+
+    async def _checkpoint_not_stored(self, job: JobRuntime, cur: EpochState, step: int,
+                                     error: Exception) -> CheckpointNotStored:
+        """The coordinator could not store, merge or record the checkpoint of ``step``: its disk
+        or its database failed, since every part was read as it came (check_part). No stage did
+        this, so the coordinator ends the epoch itself, blaming nobody, before the stage hears
+        of it: the stage's report that its upload failed then finds the epoch over and costs it
+        nothing. It counts as one of the job's recoveries, so a coordinator that can never store
+        a checkpoint still ends the job. Returns the error to answer the upload with."""
+        log.error("job %s epoch %d: could not store the checkpoint of step %d", job.id, cur.epoch,
+                  step, exc_info=error)
+        if job.current is cur and not cur.closed:
+            await self.recovery.abort_epoch(
+                job, f"the coordinator could not store the checkpoint of step {step}: {error}")
+        return CheckpointNotStored(f"could not store the checkpoint of step {step}")
 
     def checkpoint_on_record(self, job_id: str, step: int) -> Optional[int]:
         """The id of the checkpoint recorded for ``step``: what an epoch resuming from that step
@@ -588,10 +629,14 @@ class Coordinator:
         """Start reading how many tokens each row of the job's dataset has (what its steps are
         billed by, see _step_flops), or join the read under way. Off the loop: text rows are
         tokenized, and the first look at a model may fetch its tokenizer from the Hub. The task's
-        result is the lengths, or None if they cannot be read; a failed read is not tried again.
-        None outside an event loop (the read then starts with the job's first step)."""
+        result is the lengths, or None if they cannot be read. A failed read is tried again once
+        ROWS_RETRY_S have passed, by the first step that needs the rows then: one error must not
+        bill the job's steps at the most a step can cost for good. None outside an event loop
+        (the read then starts with the job's first step)."""
         task = self._row_reads.get(job.id)
-        if job.id in self._rows or (task is not None and not task.cancelled()):
+        failed = self._row_read_failed.get(job.id)
+        if job.id in self._rows or (task is not None and not task.done()) or (
+                failed is not None and time.monotonic() - failed < ROWS_RETRY_S):
             return task
         try:
             task = asyncio.get_running_loop().create_task(self._read_rows(job))
@@ -599,10 +644,11 @@ class Coordinator:
             return None
         self._row_reads[job.id] = task
         # Finished jobs bill nothing more: their rows need not be kept.
-        for job_id in [j for j in self._rows if j not in self.jobs
+        for job_id in [j for j in {*self._rows, *self._row_read_failed} if j not in self.jobs
                        or self.jobs[j].row.status in TERMINAL]:
             self._rows.pop(job_id, None)
             self._row_reads.pop(job_id, None)
+            self._row_read_failed.pop(job_id, None)
         return task
 
     async def _read_rows(self, job: JobRuntime) -> Optional[np.ndarray]:
@@ -612,11 +658,47 @@ class Coordinator:
             lengths = await asyncio.to_thread(row_lengths, self.checkpoints.root / job.id /
                                               "dataset.jsonl", job.spec.model, job.spec.max_seq_len)
         except Exception as e:
-            log.warning("job %s: could not read the rows of its dataset (%s); each of its steps "
-                        "is billed up to the most a step can cost", job.id, e)
-            lengths = None
+            log.warning("job %s: could not read the rows of its dataset (%s); its steps are billed "
+                        "up to the most a step can cost until they can be read (tried again in "
+                        "%.0fs)", job.id, e, ROWS_RETRY_S)
+            self._row_read_failed[job.id] = time.monotonic()
+            return None
+        self._row_read_failed.pop(job.id, None)
         self._rows[job.id] = lengths
+        try:
+            self._charge_held_steps(job, lengths)
+        except Exception:
+            log.exception("job %s: could not charge its held steps what their rows cost", job.id)
         return lengths
+
+    def _charge_held_steps(self, job: JobRuntime, lengths: np.ndarray) -> None:
+        """The rows of ``job`` have just been read. Its steps billed before then (up to the most
+        a step can cost) and still held for their nodes are charged what their rows cost; the
+        rest goes back to the job, and once it is over to its requester. Steps already paid stay
+        paid. An honest stage reports what its rows cost, so only a claim above that changes, and
+        the step's record keeps the claim: a replay of it still shows it was billed above its
+        cost."""
+        if job.profile is None:
+            return              # its stages cannot be sized (after a restart, until it runs again)
+        spec, profile = job.spec, job.profile
+        with self.db.session() as s:
+            runs = {(r.epoch, r.stage_idx): r for r in s.exec(
+                select(StageRun).where(StageRun.job_id == job.id)).all()}
+
+        def cost(epoch: int, stage_idx: int, step: int) -> Optional[float]:
+            run = runs.get((epoch, stage_idx))
+            if run is None:
+                return None
+            seq_len = batch_seq_len(lengths, step, spec.batch_size, spec.seed)
+            return max_stage_step_flops(profile, run.layer_start, run.layer_end, spec.batch_size,
+                                        seq_len or spec.max_seq_len)
+
+        back = self.credits.lower_held_steps(job.id, cost)
+        if back:
+            log.info("job %s: %.3e FLOPs its held steps were billed above what their rows cost "
+                     "went back to it", job.id, back)
+            if job.row.status in TERMINAL:
+                self.credits.settle_job(job.id)
 
     def _rows_now(self, job: JobRuntime) -> Optional[np.ndarray]:
         """The job's row lengths if they have been read (see read_rows, which this starts)."""
@@ -641,7 +723,9 @@ class Coordinator:
         first stage draws them (data.batch_rows) and padded to the longest of them as it pads
         them. A step's rows depend only on the job's seed and the step, so the coordinator does
         not need the stage's word for how long they were. Until it has read the dataset's rows
-        (or if it cannot), the most any step of the stage can cost."""
+        (or while it cannot), the most any step of the stage can cost; what a step still held then
+        was billed above its rows' cost goes back to the job once they are read
+        (_charge_held_steps)."""
         lengths = self._rows_now(job)
         if lengths is None:
             return self._max_step_flops(job, cur, stage_idx)
@@ -694,8 +778,9 @@ class Coordinator:
                 log.info("job %s step %d/%d loss %.4f", job.id, msg.step, job.spec.steps, msg.loss)
         # Before the budget check: the step that spends the last of the budget is paid like any
         # other, so it is checked like any other, and its bundle is asked for while the stage
-        # still runs (a cancelled stage no longer holds it).
-        await self.verification.on_step(job, node_id, msg, billed=take)
+        # still runs (a cancelled stage no longer holds it). It is the node's last billed step
+        # of the epoch, so if none of its steps has been sampled yet, this one is.
+        await self.verification.on_step(job, node_id, msg, billed=take, last=spent)
         if spent and job.row.status not in TERMINAL:  # the await above may have ended it
             await self.cancel_job(job)
             job.row.error = "FLOP budget spent"

@@ -627,3 +627,60 @@ def test_a_job_whose_model_cannot_be_read_fails(core, monkeypatch):
     assert job.row.status == "failed" and job.row.error.startswith("could not read model")
     asyncio.run(core.scheduler.tick())
     assert len(reads) == 1
+
+
+# ------------------------------------------------------------ coordinator-checkpoint-error-forfeits-contributor-credit-51ec
+# Scan finding coordinator-checkpoint-error-forfeits-contributor-credit-51ec: an upload the
+# coordinator could not store was answered with a 500 and its epoch went on; the stage then
+# failed, and its node was blamed for the coordinator's fault. A broken part was stored as it came,
+# and the merge then failed on whichever stage sent the last part.
+
+
+def test_a_part_that_is_not_a_checkpoint_file_is_refused_to_the_stage_that_sent_it(
+        core, two_stage_epoch):
+    job, parts, merges = two_stage_epoch
+
+    async def upload():
+        with pytest.raises(ValueError, match="not a checkpoint file"):
+            await core.on_checkpoint_upload(job.id, 1, 0, 5, parts[0][:-10])    # cut short
+        await core.on_checkpoint_upload(job.id, 1, 1, 5, parts[1])           # the other stage's is fine
+
+    asyncio.run(upload())
+    assert not merges and not job.current.closed and job.row.last_checkpoint_step == 0
+    asyncio.run(core.on_checkpoint_upload(job.id, 1, 0, 5, parts[0]))       # sent again, whole
+    assert len(merges) == 1 and job.row.last_checkpoint_step == 5
+
+
+def test_an_upload_is_answered_by_whose_fault_it_failed(tmp_path, tiny_model, tiny_dataset,
+                                                         monkeypatch):
+    app = create_app(EngineConfig(home=tmp_path / "home", verify_rate=0.0))
+    core, client = app.state.core, TestClient(app)    # no lifespan: only these requests run
+    core._tiny = (tiny_model, tiny_dataset)
+    job = core.submit(_spec(core))
+    job.current = EpochState(epoch=1, plans=[StagePlan(0, "n0", 0, 3, 0), StagePlan(1, "n1", 3, 6, 0)])
+    job.row.status, job.row.epoch = "running", 1
+    parts = [_stage_checkpoint(job.spec, 0, 3, 5, tmp_path / "a.safetensors"),
+             _stage_checkpoint(job.spec, 3, 6, 5, tmp_path / "b.safetensors")]
+
+    def put(stage, data):
+        return client.post(f"/jobs/{job.id}/checkpoints/5", params={"epoch": 1, "stage": stage},
+                           content=data)
+
+    r = put(0, b"not a checkpoint")
+    assert r.status_code == 400 and "not a checkpoint file" in r.json()["detail"]
+    assert put(1, parts[1]).status_code == 200 and not job.current.closed
+
+    def full(paths, out):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("slashcompute.coordinator.checkpoints.merge_checkpoints", full)
+    r = put(0, parts[0])
+    assert r.status_code == 500 and "could not store" in r.json()["detail"]
+    assert "No space left" not in r.text                     # what failed on its disk stays there
+    # Ended before the answer went out, with nobody blamed: the stage's report of its failed
+    # upload, as any agent sends it, changes nothing more.
+    assert job.current.closed and job.row.status == "recovering" and job.row.recoveries == 1
+    asyncio.run(core.recovery.on_stage_finished("n0", P.StageFinished(
+        job_id=job.id, epoch=1, stage_idx=0, reason="error", last_step=5, detail=r.text)))
+    assert job.row.recoveries == 1 and "could not store the checkpoint of step 5" in job.row.error
+    assert job.row.last_checkpoint_step == 0 and not core.checkpoints.merged_path(job.id, 5).exists()

@@ -1908,3 +1908,258 @@ def test_ui_hints_name_this_builds_ports_and_data_folder(tmp_path):
     assert "TCP 8775 on this Mac and 9710 on each" in seen[2]["probe"]
     assert "192.168.1.10:8775" in seen[2]["probe"]
     assert "(~/.slashcompute-classic/models)" in seen[2]["probe"]
+
+
+# unicode-pool-name-disables-model-catalog-51ec: a pool reached under a name a header can't carry as it is (a CJK
+# or emoji hostname) is named in X-Compute-Read-From and X-Compute-List-From percent-encoded, the same way by the
+# shell and the page; every address a header could carry before goes byte for byte as before.
+
+
+class _PoolUnderAnyName:
+    """The launcher's HTTP client as one pool with LLM support, whatever address the shell dials: every request
+    but /health is recorded (method, the URL dialled) and answered 200."""
+
+    def __init__(self) -> None:
+        self.got = []
+
+    def answer(self, method, url, **_):
+        import httpx
+        if url.endswith("/health"):
+            return httpx.Response(200, json={"ok": True, "inference_nodes": 0, "inference_transport": "direct"})
+        self.got.append((method, url))
+        return httpx.Response(200, json={"ok": True})
+
+    def get(self, url, **kw):
+        return self.answer("GET", url, **kw)
+
+    def post(self, url, **kw):
+        return self.answer("POST", url, **kw)
+
+    def delete(self, url, **kw):
+        return self.answer("DELETE", url, **kw)
+
+
+def _shell_for_any_pool_name(tmp_path, pool: _PoolUnderAnyName, uploads: list):
+    """A shell whose launcher dials ``pool`` and whose uploads land in ``uploads`` (the URL each was sent to)."""
+    import httpx
+
+    def stream(request):
+        uploads.append(str(request.url))
+        return httpx.Response(200, json={"name": "q.gguf", "layers": 4, "pushed": 1})
+
+    launcher = Launcher(home=tmp_path, python="/opt/venv/bin/python", popen=lambda *a, **k: None, http=pool,
+                        discover_fn=lambda timeout=5.0: None, lan_ip_fn=lambda: "192.168.1.20",
+                        port_free_fn=lambda host, port: True)
+    return create_shell(launcher, stream_client=httpx.AsyncClient(transport=httpx.MockTransport(stream))), launcher
+
+
+def _header_bytes_on_the_wire(app, seen: list):
+    """The shell with header values as the bytes on the wire, as a browser sends and reads them (one byte per
+    character: Latin-1), where the test client carries only UTF-8 and ASCII. A test sends such a header as its
+    UTF-8; each response's headers are kept in ``seen`` as bytes, and only the ASCII ones reach the client."""
+    async def wire(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "headers": [(k, v.decode().encode("latin-1")) for k, v in scope["headers"]]}
+
+        async def to_client(message):
+            if message["type"] == "http.response.start":
+                seen.append(dict(message["headers"]))
+                message = {**message, "headers": [(k, v) for k, v in message["headers"] if v.isascii()]}
+            await send(message)
+
+        await app(scope, receive, to_client)
+    return wire
+
+
+# Pool addresses as a user types them: an IPv4 with no port, IPv6 literals (one with a zone), mixed case with the
+# punctuation urllib's quote and encodeURIComponent treat differently, Latin-1 (its last character, and the first
+# beyond it), CJK, both at once, and an emoji.
+POOL_NAMES_TYPED = ["10.0.0.9", "[::1]:8775", "http://[fe80::1%25en0]:8765",
+                    "Pool.Example.COM:9000/a b;c?d=e&f=g!*'()~%41#h", "café.local", "ÿĀ.local",
+                    "池.local", "café-池.example", "😀.local"]
+UNDER_CJK = "http://%E6%B1%A0.local:8765"   # http://池.local:8765 as the two headers carry it
+
+
+def _every_pool_name_as_the_shell_says_it(c, launcher, seen) -> dict:
+    """{coordinator_url: the X-Compute-Read-From bytes of a list read from it} for every POOL_NAMES_TYPED."""
+    named = {}
+    for typed in POOL_NAMES_TYPED:
+        launcher.save_settings(LauncherSettings(mode="join", url=typed))
+        address = c.get("/api/status").json()["coordinator_url"]
+        assert c.get("/api/coord/inference/status").status_code == 200, typed
+        named[address] = seen[-1].get(b"x-compute-read-from")
+    return named
+
+
+def test_the_shell_names_every_pool_in_a_header_and_takes_that_name_back(tmp_path):
+    """Every address is named (X-Compute-Read-From), and a change that names it back (X-Compute-List-From) reaches
+    that pool, and only while /compute still points there. An address a header could carry before is sent and
+    taken byte for byte as before, so an older window still works with this shell; one beyond Latin-1 is
+    percent-encoded as UTF-8, run by run, instead of being left out."""
+    pool, uploads, seen = _PoolUnderAnyName(), [], []
+    app, launcher = _shell_for_any_pool_name(tmp_path, pool, uploads)
+    unload = "/api/coord/inference/models/unload"
+    with TestClient(_header_bytes_on_the_wire(app, seen), base_url=SHELL) as c:
+        named = _every_pool_name_as_the_shell_says_it(c, launcher, seen)
+        as_before = {address: said for address, said in named.items() if max(map(ord, address)) <= 0xFF}
+        assert len(as_before) == 5 and all(said == address.encode("latin-1") for address, said in as_before.items())
+        assert {address: said for address, said in named.items() if address not in as_before} == {
+            "http://ÿĀ.local:8765": b"http://\xff%C4%80.local:8765",
+            "http://池.local:8765": UNDER_CJK.encode(),
+            "http://café-池.example:8765": b"http://caf\xe9-%E6%B1%A0.example:8765",
+            "http://😀.local:8765": b"http://%F0%9F%98%80.local:8765"}
+
+        for typed, (address, said) in zip(POOL_NAMES_TYPED, named.items()):
+            launcher.save_settings(LauncherSettings(mode="join", url=typed))
+            r = c.post(unload, json={"model": "q.gguf"}, headers={"x-compute-list-from": said.decode("latin-1").encode()})
+            assert r.status_code == 200 and pool.got[-1] == ("POST", f"{address}/inference/models/unload"), address
+        reached = len(pool.got)
+        launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.8"))   # /compute moved on
+        for address, said in named.items():
+            r = c.post(unload, json={"model": "q.gguf"}, headers={"x-compute-list-from": said.decode("latin-1").encode()})
+            assert r.status_code == 409, address
+        assert len(pool.got) == reached
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_the_page_names_every_pool_as_the_shell_does(tmp_path):
+    """What the page compares a list's label with, and sends back with a change or an upload, is the shell's own
+    name for the pool, character for character, for every address. Encoding twice changes nothing."""
+    pool, uploads, seen = _PoolUnderAnyName(), [], []
+    app, launcher = _shell_for_any_pool_name(tmp_path, pool, uploads)
+    with TestClient(_header_bytes_on_the_wire(app, seen), base_url=SHELL) as c:
+        named = _every_pool_name_as_the_shell_says_it(c, launcher, seen)
+    addresses = list(named)
+    page = f"{json.dumps(addresses)}.map(poolHeader)"
+    once, twice = _dom_probes(tmp_path, [{"routes": {}}, {"routes": {}, "run": "0", "probe": page},
+                                         {"routes": {}, "run": "0", "probe": f"{page}.map(poolHeader)"}])
+    assert once == [said.decode("latin-1") for said in named.values()]
+    assert twice == once
+
+
+# A browser's fetch: a header value outside Latin-1 is a TypeError, as in every browser. Each change to a model
+# is recorded with the pool it names (X-Compute-List-From).
+BROWSER_FETCH = """
+  globalThis.realFetch = globalThis.realFetch || fetch; globalThis.listed = [];
+  fetch = (path, opts = {}) => {
+    const bad = Object.values(opts.headers || {}).find((v) => /[^\\x00-\\xff]/.test(v));
+    if (bad !== undefined) return Promise.reject(new TypeError(`Invalid header value: ${bad}`));
+    if (path.includes("/inference/models/")) listed.push([path.split("/").pop(), (opts.headers || {})["x-compute-list-from"]]);
+    return realFetch(path, opts);
+  };
+  globalThis.toasts = []; toast = (text, tone = "ok") => toasts.push([text, tone]); window.confirm = () => true;
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_pool_under_a_cjk_name_keeps_its_model_list_and_takes_the_changes_pressed_on_it(tmp_path):
+    """The finding: the app joined 池.local. The shell names the pool its answers came from, percent-encoded, so
+    the LLMs tab keeps the pool's list, labelled with it and open to changes. Unload, Stop serving and Remove each
+    name that pool in a header the window can send, and the shell lets them through to it; once /compute points at
+    another pool, the same changes are refused and that pool hears nothing."""
+    pool, uploads = _PoolUnderAnyName(), []
+    app, launcher = _shell_for_any_pool_name(tmp_path, pool, uploads)
+    launcher.save_settings(LauncherSettings(mode="join", url="池.local"))
+    press = {"unload": 'actions["llm-unload"]({ dataset: { model: "q.gguf" }, textContent: "Unload" })',
+             "serving": 'actions["llm-serving"]({ dataset: { model: "q.gguf", on: "0" }, textContent: "Stop serving" })',
+             "remove": 'actions["llm-remove"]({ dataset: { model: "q.gguf" }, textContent: "Remove" })'}
+    with TestClient(app, base_url=SHELL) as c:
+        said = c.get("/api/coord/inference/status").headers.get("x-compute-read-from")
+        assert said == UNDER_CJK and c.get("/api/status").json()["coordinator_url"] == "http://池.local:8765"
+        page = {**_llm_pool("pool-c", "池.local", "ccc"), "__headers__": {"x-compute-read-from": said}}
+        shown, *pressed = _dom_probes(tmp_path, [
+            {"routes": page},
+            {"routes": page, "run": JOB_CARDS + 'showTab("llm")', "probe": f"[state.llm.netFor, state.llm.error, {CATALOG}]"},
+            *({"routes": page, "run": BROWSER_FETCH + act, "probe": "[listed, toasts.filter(([, tone]) => tone === 'bad')]"}
+              for act in press.values()),
+        ])
+        assert shown == [UNDER_CJK, "", [True, [[False, False, False]], "", False]]   # kept, labelled, unlocked
+        assert pressed == [[[[change, UNDER_CJK]], []] for change in press]
+
+        body = {"model": "q.gguf", "seen": {"pool": "pool-c", "sha256": "ccc", "status": "ready"}}
+        for change in press:   # what the page sent, as the shell takes it
+            r = c.post(f"/api/coord/inference/models/{change}", json=body, headers={"x-compute-list-from": UNDER_CJK})
+            assert r.status_code == 200 and pool.got[-1] == ("POST", f"http://池.local:8765/inference/models/{change}")
+        reached = len(pool.got)
+        launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.9"))   # /compute moved on
+        other = ("Nothing was changed: that list of models is from another pool, and /compute now points at a "
+                 "different one. Look at the list again.")
+        for change in press:
+            r = c.post(f"/api/coord/inference/models/{change}", json=body, headers={"x-compute-list-from": UNDER_CJK})
+            assert (r.status_code, r.json()) == (409, {"detail": other}), change
+        assert len(pool.got) == reached
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_list_the_shell_names_no_pool_for_says_why_it_is_not_shown(tmp_path):
+    """Should the shell ever answer without naming the pool (it names every pool it can reach now), the tab shows
+    no list it could not label, and says why under Send instead of waiting in silence."""
+    page = {k: v for k, v in _llm_pool("pool-c", "池.local", "ccc").items() if k != "__headers__"}
+    [unnamed] = _dom_probes(tmp_path, [
+        {"routes": page},
+        {"routes": page, "run": JOB_CARDS + 'showTab("llm"); dropLlm(); loadLlm().then(renderLlm)',
+         "probe": f"[state.llm.net, state.llm.error, {CATALOG}, (state.llm.why || {{}}).text]"},
+    ])
+    named_none = "/compute did not say which pool its list of models came from."
+    assert unnamed == [None, named_none, [False, [], "", False], f"Can't reach the pool's LLM service: {named_none}"]
+
+
+# An XMLHttpRequest as browsers have it: setRequestHeader takes a Latin-1 byte string and throws a TypeError for
+# anything else. `refuse` names a step that throws regardless (a request this window can't start).
+BROWSER_XHR = """
+  globalThis.xhrs = []; globalThis.refuse = ""; globalThis.threw = "";
+  XMLHttpRequest = function () {
+    const x = { upload: {}, headers: {}, url: "", sent: false, status: 0, responseText: "",
+      open(method, url) { if (refuse === "open") throw new TypeError("open refused"); x.url = url; },
+      setRequestHeader(name, value) {
+        if (refuse === "setRequestHeader" || /[^\\x00-\\xff]/.test(value)) {
+          throw new TypeError("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+        }
+        x.headers[name] = value;
+      },
+      send(file) { if (refuse === "send") throw new TypeError("send refused"); x.sent = true; } };
+    xhrs.push(x);
+    return x;
+  };
+  globalThis.upload = (name) => { try { uploadModel({ name, size: 1024 }); } catch (e) { threw = String(e); } };
+"""
+UPLOADING = ('[state.llm.upload && state.llm.upload.name, xhrs.map((x) => [x.url, x.headers["x-compute-list-from"] ?? null, '
+             'x.sent]), $("#l-upmsg").textContent, $("#l-upmsg").className, threw]')
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_an_upload_to_a_pool_under_a_cjk_name_goes_and_one_that_cannot_start_never_blocks_the_next(tmp_path):
+    """Uploading to 池.local starts: the header naming the pool is one the window can send, and the shell takes the
+    upload to that pool (and refuses it once /compute points elsewhere). When the window can't start a request at
+    all, whatever the reason, the upload is not left marked as on its way: it says so, and the next one starts."""
+    pool, uploads = _PoolUnderAnyName(), []
+    app, launcher = _shell_for_any_pool_name(tmp_path, pool, uploads)
+    launcher.save_settings(LauncherSettings(mode="join", url="池.local"))
+    page = {**_llm_pool("pool-c", "池.local", "ccc"), "__headers__": {"x-compute-read-from": UNDER_CJK}}
+    finish = ('xhrs[0].status = 200; xhrs[0].responseText = JSON.stringify({ name: "q.gguf", layers: 4, pushed: 1 }); '
+              'xhrs[0].onload && xhrs[0].onload()')   # (an upload that never started has no onload)
+    not_started = "Upload failed: this window could not start sending the file."
+    started, finished, header_refused, after_header, open_refused, send_refused, after_send = _dom_probes(tmp_path, [
+        {"routes": page},
+        {"routes": page, "run": BROWSER_XHR + 'upload("q.gguf")', "probe": UPLOADING},
+        {"routes": page, "run": finish, "probe": "[state.llm.upload, $('#l-upmsg').textContent]"},
+        {"routes": page, "run": 'refuse = "setRequestHeader"; upload("r.gguf")', "probe": UPLOADING},
+        {"routes": page, "run": 'refuse = ""; upload("r.gguf")', "probe": UPLOADING},
+        {"routes": page, "run": 'xhrs.at(-1).onabort?.(); refuse = "open"; upload("s.gguf")', "probe": UPLOADING},
+        {"routes": page, "run": 'refuse = "send"; upload("s.gguf")', "probe": UPLOADING},
+        {"routes": page, "run": 'refuse = ""; upload("s.gguf")', "probe": UPLOADING},
+    ])
+    upload = "/api/models/upload?name="
+    assert started[:2] == ["q.gguf", [[f"{upload}q.gguf", UNDER_CJK, True]]] and started[4] == ""
+    assert finished[0] is None and finished[1].startswith("q.gguf: 4 layers, sent to 1 head.")
+    for refused in (header_refused, open_refused, send_refused):
+        assert refused[0] is None and refused[2:] == [not_started, "msg bad", ""]
+    assert after_header[0] == "r.gguf" and after_header[1][-1] == [f"{upload}r.gguf", UNDER_CJK, True]
+    assert after_send[0] == "s.gguf" and after_send[1][-1] == [f"{upload}s.gguf", UNDER_CJK, True]
+
+    with TestClient(app, base_url=SHELL) as c:   # what the page sent, as the shell takes it
+        r = c.post("/api/models/upload?name=q.gguf", content=b"GGUF", headers={"x-compute-list-from": started[1][0][1]})
+        assert r.status_code == 200 and len(uploads) == 1
+        launcher.save_settings(LauncherSettings(mode="join", url="10.0.0.9"))
+        r = c.post("/api/models/upload?name=q.gguf", content=b"GGUF", headers={"x-compute-list-from": started[1][0][1]})
+        assert r.status_code == 409 and r.json()["detail"].startswith("Nothing was uploaded") and len(uploads) == 1

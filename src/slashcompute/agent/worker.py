@@ -19,12 +19,14 @@ import httpx
 
 from slashcompute.agent.http import CoordHTTP
 from slashcompute.agent.throttle import make_pace
+from slashcompute.common.config import EngineConfig
 from slashcompute.common.protocol import StageAssignment, StageFinished, StageReady, StepMetrics
 from slashcompute.metering.recorder import UsageRecorder
 from slashcompute.pipeline.data import load_examples
 from slashcompute.pipeline.local import build_compute
 from slashcompute.pipeline.model_profile import profile_model
 from slashcompute.pipeline.schedule import StageResult, StageRunner, StepStats
+from slashcompute.pipeline.stage import KeepLimits
 from slashcompute.transport import Link, LinkServer, connect
 
 log = logging.getLogger(__name__)
@@ -37,6 +39,16 @@ OnMessage = Callable[[object], Awaitable[None]]
 def bundle_path(job_dir: Path, step: int) -> Path:
     """Where a stage saves what a replay of ``step`` needs (see ``StageSession.save_bundle``)."""
     return job_dir / f"bundle_{step}.safetensors"
+
+
+def keep_limits() -> KeepLimits:
+    """How much this Mac's stage keeps of the steps the coordinator has not acknowledged yet:
+    this Mac's own settings, not the coordinator's, as they are about its disk and memory. (A
+    sandboxed worker has the agent's environment.)"""
+    cfg = EngineConfig.from_env()
+    return KeepLimits(disk_bytes=cfg.verify_keep_disk_bytes,
+                      memory_bytes=cfg.verify_keep_memory_bytes,
+                      free_disk_bytes=cfg.verify_keep_free_disk_bytes)
 
 
 class StageSession:
@@ -175,7 +187,8 @@ async def run_stage(ctx: WorkerContext, emit: OnMessage) -> StageResult:
 
         compute = build_compute(spec, asg.layer_start, asg.layer_end, asg.num_layers,
                                 ring_size=asg.verify_ring_size,
-                                keep_path=lambda step: bundle_path(ctx.job_dir, step))
+                                keep_path=lambda step: bundle_path(ctx.job_dir, step),
+                                keep_limits=keep_limits())
         if resume_from is not None:
             compute.load_checkpoint(resume_from)
 
@@ -273,8 +286,9 @@ def _serve_stdin(ctx: WorkerContext, lines: Iterable[bytes], answer: Callable[[d
     more on a big model, and the steps held must not wait for it: a sampled step was reported
     as no longer held while the worker still had it, and a worker stopped in the middle of a
     call was killed with its unreported steps in memory. So what touches them is done here
-    (StageCompute keeps them behind a lock and writes them without MLX); a drain is the event
-    loop's, and ``on_loop`` hands it over."""
+    (StageCompute keeps them behind a lock and writes them without MLX, and a settle wakes a
+    stage holding a step back for room through its loop); a drain is the event loop's, and
+    ``on_loop`` hands it over."""
     for line in lines:
         try:
             msg = json.loads(line)

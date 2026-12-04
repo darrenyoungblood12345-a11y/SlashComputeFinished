@@ -156,10 +156,10 @@ class VerifyBundleReady(Msg):
     # before the coordinator has read the step's report it takes back with the report (the
     # step is then neither paid nor asked for).
     #   "not_held"     the agent does not have the step's bundle (any more).
-    #   "unreachable"  it has the bundle, but its upload could not reach the coordinator,
-    #                  retried until shortly before ``VerifyFetch.wait_s`` ran out. The
-    #                  coordinator keeps the step asked for until its fetch deadline, so the
-    #                  bundle can still arrive.
+    #   "unreachable"  it has the bundle, but its upload did not get through (no connection,
+    #                  or a server error on the way), retried until shortly before
+    #                  ``VerifyFetch.wait_s`` ran out. The coordinator keeps the step asked
+    #                  for until its fetch deadline, so the bundle can still arrive.
     error_kind: Optional[str] = None
 
 

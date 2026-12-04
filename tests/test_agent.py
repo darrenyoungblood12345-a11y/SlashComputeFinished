@@ -368,7 +368,9 @@ async def test_a_bundle_upload_keeps_trying_for_as_long_as_the_coordinator_waits
 
 async def test_one_slow_connect_cannot_outlast_the_coordinators_wait(tmp_path):
     """Connecting had the whole HTTP timeout (120 s): an address that drops packets used up the
-    coordinator's wait in one try. The rest of an upload keeps the client's own timeout."""
+    coordinator's wait in one try. The rest of an upload is cut to that wait too (see the test
+    of replay-transfer-failure-erases-earnings-b83f at the end); without one it keeps the
+    client's own timeout."""
     import threading
     import time
 
@@ -397,12 +399,13 @@ async def test_one_slow_connect_cannot_outlast_the_coordinators_wait(tmp_path):
     assert time.monotonic() - start < 1.2 + 0.5
     assert _bundle_replies(sent)["v1"].error_kind == "unreachable"
     [first] = timeouts
-    assert first.connect <= 1.2 and first.read == first.write == daemon.opt.http.timeout
+    assert max(first.connect, first.read, first.write, first.pool) <= 1.2
 
     daemon.opt.http.put_bytes = lambda path, data, params=None, timeout=None: timeouts.append(timeout)
     await daemon._handle(_fetch("v2"))                          # an older coordinator says nothing
     await _until(lambda: "v2" in _bundle_replies(sent))
     assert timeouts[1].connect == daemon_mod.BUNDLE_CONNECT_TIMEOUT_S < daemon.opt.http.timeout
+    assert timeouts[1].read == timeouts[1].write == daemon.opt.http.timeout
 
 
 def test_a_timeout_given_to_one_upload_applies_to_that_upload_only(monkeypatch):
@@ -2148,3 +2151,147 @@ async def test_stopping_waits_for_the_coordinator_to_ask_for_the_last_step(tmp_p
         if not running.done():
             running.cancel()
         server.close()
+
+
+# ------------------------------------------------------------ replay-transfer-failure-erases-earnings-b83f
+# Scan finding replay-transfer-failure-erases-earnings-b83f: a bundle upload answered with a server
+# error (the coordinator's own 500, a proxy's 502, 503 or 504, a 429) was tried once and reported
+# as a plain error, which the coordinator takes as the Mac keeping the step back: what it earned in
+# the epoch so far, and a strike, for an outage that was not its doing. And every try but its
+# connect kept the client's 120 s timeout, so the last one could run two minutes past the wait.
+
+
+def _answering(statuses, calls):
+    """An upload that the n-th try finds answered with the HTTP status ``statuses[n]`` (past the
+    end, the last one; None: it gets through)."""
+    import httpx
+
+    def put_bytes(path, data, params=None, timeout=None):
+        calls.append(timeout)
+        answer = statuses[min(len(calls), len(statuses)) - 1]
+        if answer is not None:
+            req = httpx.Request("POST", "http://c" + path)
+            httpx.Response(answer, request=req).raise_for_status()
+
+    return put_bytes
+
+
+def _quick_retries(monkeypatch, margin=0.1):
+    """Pauses between tries of 0.01 s, the last try ``margin`` before the coordinator's wait ends."""
+    from slashcompute.agent import daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_RETRY_DELAYS_S", (0.01, 0.01, 0.01, 0.01))
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_STEADY_DELAY_S", 0.01)
+    monkeypatch.setattr(daemon_mod, "BUNDLE_UPLOAD_MARGIN_S", margin)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 429, 408])
+async def test_a_bundle_upload_answered_with_a_server_error_is_tried_again_and_gets_through(
+        tmp_path, monkeypatch, status):
+    _quick_retries(monkeypatch)
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    calls = []
+    daemon.opt.http.put_bytes = _answering([status, status, None], calls)
+    await daemon._handle(_fetch("v1"))
+    await _until(lambda: _bundle_replies(sent))
+    reply = _bundle_replies(sent)["v1"]
+    assert len(calls) == 3                                      # two server errors, then through
+    assert reply.error is None and reply.error_kind is None and reply.path
+    assert daemon._uploads == 0
+
+
+@pytest.mark.parametrize("wait_s", [0.4, None])
+async def test_a_server_error_that_lasts_is_reported_as_not_getting_through_never_as_a_refusal(
+        tmp_path, monkeypatch, wait_s):
+    """Tried for as long as the coordinator waits, or on the fixed schedule for one that does
+    not say how long (an older coordinator, which reads "unreachable" as still waiting)."""
+    import time
+
+    from slashcompute.common.protocol import VerifyFetch
+
+    _quick_retries(monkeypatch)
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    calls = []
+    daemon.opt.http.put_bytes = _answering([503], calls)
+    start = time.monotonic()
+    await daemon._handle(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3,
+                                     wait_s=wait_s))
+    await _until(lambda: _bundle_replies(sent), 5)
+    reply = _bundle_replies(sent)["v1"]
+    assert reply.error_kind == "unreachable" and "503" in reply.error and reply.path is None
+    if wait_s is None:
+        assert len(calls) == 5                                  # the fixed schedule
+    else:
+        assert len(calls) > 5 and time.monotonic() - start < wait_s
+    assert daemon._uploads == 0
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 409, 413])
+async def test_an_answer_that_turns_the_bundle_down_is_still_tried_once_and_final(
+        tmp_path, monkeypatch, status):
+    _quick_retries(monkeypatch)
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    calls = []
+    daemon.opt.http.put_bytes = _answering([status], calls)
+    await daemon._handle(_fetch("v1"))
+    await _until(lambda: _bundle_replies(sent))
+    reply = _bundle_replies(sent)["v1"]
+    assert len(calls) == 1 and reply.error_kind is None and str(status) in reply.error
+
+
+async def test_no_try_of_a_bundle_upload_runs_past_the_coordinators_wait(tmp_path, monkeypatch):
+    """The last try kept the client's own timeout (120 s) once connected: a transfer that stalled
+    went on two minutes past the wait, while the coordinator settled the step as not handed over
+    and turned the late upload away. Every part of each try's timeout is cut to what is left."""
+    import threading
+    import time
+
+    import httpx
+
+    from slashcompute.common.protocol import VerifyFetch
+
+    _quick_retries(monkeypatch)
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    released, tries = threading.Event(), []
+
+    def put_bytes(path, data, params=None, timeout=None):
+        tries.append((time.monotonic(), timeout))
+        req = httpx.Request("POST", "http://c" + path)
+        if len(tries) < 3:
+            raise httpx.ConnectError("connection refused", request=req)
+        released.wait(timeout.read)                             # sent, and no answer comes
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    daemon.opt.http.put_bytes = put_bytes
+    wait_s = 0.4
+    start = time.monotonic()
+    try:
+        await daemon._handle(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3,
+                                         wait_s=wait_s))
+        await _until(lambda: _bundle_replies(sent), 3)
+    finally:
+        released.set()
+    assert time.monotonic() - start < wait_s + 0.3
+    assert _bundle_replies(sent)["v1"].error_kind == "unreachable" and len(tries) == 3
+    for at, timeout in tries:
+        assert max(timeout.connect, timeout.read, timeout.write, timeout.pool) <= (
+            start + wait_s - at + 0.2)
+
+
+async def test_a_bundle_asked_for_once_the_wait_is_over_is_not_sent(tmp_path):
+    """Asked again after the coordinator's wait has run out (it says 0 s): nothing it sends can
+    arrive in time, so it does not try, and says it could not get the bundle through."""
+    from slashcompute.common.protocol import VerifyFetch
+
+    daemon, sent = _verify_daemon(tmp_path)
+    daemon._stage = _held_stage()
+    calls = []
+    daemon.opt.http.put_bytes = _answering([None], calls)
+    await daemon._handle(VerifyFetch(verify_id="v1", job_id="j", epoch=1, stage_idx=0, step=3,
+                                     wait_s=0.0))
+    await _until(lambda: _bundle_replies(sent))
+    assert calls == [] and _bundle_replies(sent)["v1"].error_kind == "unreachable"

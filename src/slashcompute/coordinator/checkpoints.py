@@ -4,10 +4,15 @@ a resumed job can be re-partitioned freely.
 
 Files appear atomically (written to a temp name, then renamed), so a stage
 downloading a resume checkpoint never reads half of one. Callers serialize
-uploads per job and never re-merge a step they have already recorded."""
+uploads per job and never re-merge a step they have already recorded.
+
+Each upload is read as it is stored (check_part): a file that cannot be read is
+its own stage's fault, so the merge never fails on one, and whatever does go
+wrong when storing or merging is this coordinator's own (its disk, say)."""
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -25,6 +30,24 @@ log = logging.getLogger(__name__)
 
 _ADAPTER_KEY = re.compile(r"^adapter/layers\.L(\d+)\.(.+)$")
 _MERGED_NAME = re.compile(r"^step_(\d+)\.safetensors$")
+
+
+class BadCheckpoint(ValueError):
+    """An upload that is not a checkpoint file: the fault of the stage that sent it."""
+
+
+class CheckpointNotStored(RuntimeError):
+    """The coordinator could not store or record a checkpoint it was sent: nobody else's fault."""
+
+
+def check_part(data: bytes) -> None:
+    """Read a stage's upload as the merge will, from memory: what fails here is the file
+    itself, never this coordinator's disk. A broken part found only by the merge would fail
+    the upload of whichever stage happened to send the last part."""
+    try:
+        mx.eval(list(mx.load(io.BytesIO(data), format="safetensors").values()))
+    except (RuntimeError, ValueError) as e:
+        raise BadCheckpoint(f"not a checkpoint file: {e}") from e
 
 
 def _write_atomic(path: Path, write: Callable[[Path], None]) -> None:
@@ -62,7 +85,9 @@ class CheckpointStore:
     def store_stage(self, job_id: str, epoch: int, step: int, stage_idx: int, data: bytes,
                     num_stages: int, merge: bool = True) -> Optional[Path]:
         """Save one stage's upload. Returns the merged path once the step is
-        complete for this epoch (and ``merge`` is set), else None."""
+        complete for this epoch (and ``merge`` is set), else None. BadCheckpoint
+        if the upload is not a file the merge can read; it is not stored."""
+        check_part(data)
         _write_atomic(self.stage_path(job_id, epoch, step, stage_idx), lambda tmp: tmp.write_bytes(data))
         if not merge:
             return None

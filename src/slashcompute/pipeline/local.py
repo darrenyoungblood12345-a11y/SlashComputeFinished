@@ -12,16 +12,17 @@ from slashcompute.pipeline.data import load_examples
 from slashcompute.pipeline.lora import apply_lora
 from slashcompute.pipeline.schedule import StageRunner, StepStats
 from slashcompute.pipeline.shard import load_shard
-from slashcompute.pipeline.stage import StageCompute
+from slashcompute.pipeline.stage import KeepLimits, StageCompute
 from slashcompute.transport import Link, MemoryLink
 
 
 def build_compute(spec: LoraFinetuneSpec, start: int, end: int, num_layers: int,
                   ring_size: int = 8,
-                  keep_path: Optional[Callable[[int], Path]] = None) -> StageCompute:
+                  keep_path: Optional[Callable[[int], Path]] = None,
+                  keep_limits: Optional[KeepLimits] = None) -> StageCompute:
     shard, _ = load_shard(spec.model, start, end, num_layers)
     apply_lora(shard, spec.lora_targets, spec.lora_rank, spec.lora_scale, spec.seed)
-    return StageCompute(shard, spec.learning_rate, ring_size, keep_path)
+    return StageCompute(shard, spec.learning_rate, ring_size, keep_path, keep_limits)
 
 
 async def run_local_pipeline(spec: LoraFinetuneSpec, boundaries: list[int], workdir: Path,

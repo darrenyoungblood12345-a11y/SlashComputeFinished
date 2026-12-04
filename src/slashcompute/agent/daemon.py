@@ -78,6 +78,20 @@ LEAVE_FLUSH_S = 10.0
 OLD_SESSION_KEEP_S = 600.0
 
 
+def _not_through(e: Exception) -> bool:
+    """Did a bundle upload fail on the way rather than being turned down? A transport error, or
+    an answer that the server or something in between failed: a 5xx (the coordinator's own, or a
+    proxy's 502, 503 or 504), 429 Too Many Requests or 408 Request Timeout. Such an upload is
+    tried again and, if it never gets through, reported as "unreachable": none of these says the
+    coordinator does not want the bundle. Any other answer (413, 404, ...) does, and is final."""
+    if isinstance(e, httpx.TransportError):
+        return True
+    if isinstance(e, httpx.HTTPStatusError):
+        status = e.response.status_code
+        return status >= 500 or status in (408, 429)
+    return False
+
+
 def _rejection(e: Exception) -> str:
     """Why the coordinator refused us for good (application close codes 4000-4999), else ""."""
     rcvd = getattr(e, "rcvd", None)
@@ -941,13 +955,14 @@ class Daemon:
                 error = "the stage did not answer in time"
             else:
                 error, kind = "bundle no longer held", "not_held"
-        except httpx.TransportError as e:
-            # Still here, so the coordinator keeps waiting for it (see VerifyBundleReady).
-            log.warning("verify bundle upload could not reach the coordinator: %s", e)
-            error, kind = f"bundle upload failed: {e}", "unreachable"
         except Exception as e:           # the coordinator must hear back, and the session must survive
-            log.exception("verify bundle upload failed")
             error = f"bundle upload failed: {e}"
+            if _not_through(e):
+                # Still here, so the coordinator keeps waiting for it (see VerifyBundleReady).
+                log.warning("verify bundle upload could not reach the coordinator: %s", e)
+                kind = "unreachable"
+            else:
+                log.exception("verify bundle upload failed")
         finally:
             self._uploads -= 1
         if self._answering.get(msg.verify_id) is not msg:
@@ -959,16 +974,19 @@ class Daemon:
         ))
 
     async def _upload_bundle(self, path: str, src: Path, until: Optional[float]) -> None:
-        """Upload a sampled step's bundle, trying again while the coordinator cannot be reached
-        (a blip must not cost the epoch's earnings): until shortly before ``until``, or on the
-        fixed schedule when the coordinator did not say how long it waits, and never once the
-        agent stops. An HTTP error is the coordinator's answer, and final."""
+        """Upload a sampled step's bundle, trying again while it does not get through (a blip, or
+        a server error on the way, must not cost the epoch's earnings; see _not_through): until
+        shortly before ``until``, or on the fixed schedule when the coordinator did not say how
+        long it waits, and never once the agent stops. Any other answer is the coordinator
+        turning the bundle down, and final."""
         pauses = iter(BUNDLE_UPLOAD_RETRY_DELAYS_S)
         while True:
             try:
                 await asyncio.to_thread(self._upload, path, src, self._bundle_timeout(until))
                 return
-            except httpx.TransportError as e:
+            except httpx.HTTPError as e:
+                if not _not_through(e):
+                    raise
                 delay = next(pauses, None if until is None else BUNDLE_UPLOAD_STEADY_DELAY_S)
                 if delay is not None and until is not None:
                     # The last try comes just before the coordinator stops waiting, not after.
@@ -982,12 +1000,18 @@ class Daemon:
                     raise
 
     def _bundle_timeout(self, until: Optional[float]) -> httpx.Timeout:
-        """The client's own timeout, but a short connect that cannot outlast the coordinator's
-        wait (it still gets a second when that is nearly over)."""
-        connect = BUNDLE_CONNECT_TIMEOUT_S
-        if until is not None:
-            connect = max(min(connect, until - time.monotonic()), 1.0)
-        return httpx.Timeout(self.opt.http.timeout, connect=connect)
+        """The client's own timeout with a short connect, every part of it cut to what is left
+        of the coordinator's wait. A stalled transfer used to keep the client's 120 s, so the
+        last try could run two minutes past that wait: by then the coordinator had settled the
+        step as not handed over and answered the late upload with a 404. With no time left, the
+        upload is not tried (TimeoutException: reported as "unreachable")."""
+        timeout, connect = self.opt.http.timeout, BUNDLE_CONNECT_TIMEOUT_S
+        if until is None:
+            return httpx.Timeout(timeout, connect=connect)
+        left = until - time.monotonic()
+        if left <= 0:
+            raise httpx.TimeoutException("the coordinator has stopped waiting for the bundle")
+        return httpx.Timeout(min(timeout, left), connect=min(connect, left))
 
     async def _on_verify(self, msg: VerifyRequest) -> None:
         # Downloads, replays and uploads run off the event loop so heartbeats keep flowing.

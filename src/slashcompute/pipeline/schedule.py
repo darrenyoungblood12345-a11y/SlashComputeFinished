@@ -20,6 +20,7 @@ harmless leftover and is dropped. Only a frame no step can explain raises
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -82,9 +83,12 @@ class StageRunner:
     # Longest a neighbour may stay silent before this stage gives up on it (None: no limit).
     peer_timeout: Optional[float] = None
     drain: asyncio.Event = field(default_factory=asyncio.Event)
+    paused: bool = False  # holding a step back until there is room to keep it (_wait_for_room)
 
     _busy: float = 0.0
     _checkpointed: set = field(default_factory=set)
+    _room: asyncio.Event = field(default_factory=asyncio.Event)   # settle may have made room
+    _loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ------------------------------------------------------------ helpers
 
@@ -129,9 +133,57 @@ class StageRunner:
         mx.reset_peak_memory()
         return time.perf_counter()
 
+    def _settled(self) -> None:
+        """The compute was told of acknowledged steps, from whichever thread (a sandboxed
+        worker's stdin thread among them): a step held back for room looks again."""
+        loop = self._loop
+        if loop is None:
+            return                       # not running yet: it looks before it waits
+        with contextlib.suppress(RuntimeError):      # the loop has closed: we are exiting
+            loop.call_soon_threadsafe(self._room.set)
+
+    async def _wait_for_room(self, step: int) -> None:
+        """Hold ``step`` back while computing it would keep more of the steps the coordinator
+        has not acknowledged than the stage may (StageCompute.has_room), until acknowledgements
+        (settle) make room: nothing kept is let go for it, and the Mac's disk and memory do not
+        fill. A cancel ends the wait, as it ends the stage. So does a drain, and a draining
+        stage does not wait again: the first stage stops at its next step boundary, and a later
+        one must run the step the first one is in for that stop to reach it (the agent ends a
+        drain that overruns grace_period_s).
+
+        Neighbours are not told: to them this stage is a silent peer, given up on after
+        peer_timeout. It takes acknowledgements minutes behind with the default limits, which a
+        coordinator reading this agent's reports never lets happen."""
+        c, since = self.compute, None
+        try:
+            while True:
+                self._room.clear()               # before looking: a settle from now on wakes us
+                if self.drain.is_set() or c.has_room():
+                    return
+                if since is None:
+                    since, self.paused = time.monotonic(), True
+                    disk, memory = c.kept_bytes()
+                    log.warning("holding step %d back: %.0f MB on disk and %.0f MB in memory are "
+                                "kept for steps the coordinator has not acknowledged, as much as "
+                                "this Mac allows (SLASHCOMPUTE_VERIFY_KEEP_*); going on once it "
+                                "does", step, disk / 1e6, memory / 1e6)
+                waits = [asyncio.ensure_future(self._room.wait()),
+                         asyncio.ensure_future(self.drain.wait())]
+                try:
+                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for w in waits:
+                        w.cancel()
+        finally:
+            if since is not None:
+                self.paused = False
+                log.info("step %d held back for %.0fs", step, time.monotonic() - since)
+
     # ------------------------------------------------------------ main loop
 
     async def run(self) -> StageResult:
+        self._loop = asyncio.get_running_loop()
+        self.compute.on_settle = self._settled
         if self.compute.is_first:
             return await self._run_first()
         return await self._run_downstream()
@@ -148,6 +200,9 @@ class StageRunner:
                     await self.next.send(Frame(kind, {"step": step}))
                 return StageResult("done" if kind == "done" else "drained", step)
 
+            await self._wait_for_room(step + 1)
+            if self.drain.is_set():
+                continue                     # drained while it waited: it stops instead
             step += 1
             t0 = self._begin_step()
             batch: Batch = make_batch(self.examples, step, self.batch_size, self.seed)
@@ -198,6 +253,8 @@ class StageRunner:
                 return StageResult("done" if first.kind == "done" else "drained", step)
 
             step = first.meta["step"]
+            # Here, not before the frame is read: a stop or done gets through whatever is kept.
+            await self._wait_for_room(step)
             seen = {first.meta["mb"]}
             t0 = self._begin_step()
             adapters = c.current_adapters()

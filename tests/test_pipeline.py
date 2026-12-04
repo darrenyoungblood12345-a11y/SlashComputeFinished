@@ -391,3 +391,371 @@ def test_a_step_the_disk_would_not_take_is_still_handed_over(tiny_model, tiny_da
     c.release_ring()                                        # the stage ends: 4 and 5 go to disk
     assert _kept(tmp_path) == ["asked", "bundle_4.safetensors", "bundle_5.safetensors"]
     assert not c.save_bundle(3, tmp_path / "three.safetensors")
+
+
+# unbounded-replay-retention-exhausts-worker-resources-51ec
+
+
+def _even_dataset(folder):
+    """Rows of one length, so every step of a stage keeps a bundle of the same weight."""
+    from slashcompute.pipeline.tiny import make_tiny_dataset
+
+    return make_tiny_dataset(folder / "even.jsonl", min_len=32, max_len=32)
+
+
+def _keeping_pipeline(spec, boundaries, workdir, limits, acknowledged, ring_size=2):
+    """The stages of one pipeline over in-memory links, each keeping the steps that leave its
+    ring unacknowledged in ``workdir/keep<i>``, within ``limits[i]``, as an agent's stage
+    does. Each step of stage i is settled once reported while ``acknowledged[i]`` is true, as a
+    coordinator that keeps up does. Returns the computes, the runners and the stats by stage."""
+    from slashcompute.pipeline.stage import KeepLimits
+
+    n = len(boundaries) - 1
+    examples = load_examples(spec.dataset_path, spec.model, spec.max_seq_len)
+    links = [MemoryLink.pair() for _ in range(n - 1)]
+    computes, runners, stats = [], [], {i: [] for i in range(n)}
+    for i in range(n):
+        keep = workdir / f"keep{i}"
+        c = build_compute(spec, boundaries[i], boundaries[i + 1], boundaries[-1],
+                          ring_size=ring_size,
+                          keep_path=lambda step, keep=keep: keep / f"bundle_{step}.safetensors",
+                          keep_limits=limits[i] if limits else KeepLimits())
+        ckdir = workdir / f"stage{i}"
+        ckdir.mkdir(parents=True, exist_ok=True)
+
+        async def on_step(s, i=i, c=c):
+            stats[i].append(s)
+            if acknowledged[i]:
+                c.settle(s.step)
+
+        computes.append(c)
+        runners.append(StageRunner(
+            compute=c, total_steps=spec.steps, microbatches=spec.microbatches,
+            microbatch_size=spec.microbatch_size, checkpoint_every=spec.steps, checkpoint_dir=ckdir,
+            prev=links[i - 1][1] if i > 0 else None, next=links[i][0] if i < n - 1 else None,
+            examples=examples if i == 0 else None, batch_size=spec.batch_size, seed=spec.seed,
+            on_step=on_step,
+        ))
+    return computes, runners, stats
+
+
+async def _bundle_weights(spec, boundaries, workdir):
+    """What one step's bundle weighs in host memory, by stage, measured on a real step."""
+    from slashcompute.pipeline.stage import _nbytes
+
+    computes, runners, _ = _keeping_pipeline(spec.model_copy(update={"steps": 1}), boundaries,
+                                             workdir, None, [False] * (len(boundaries) - 1))
+    await asyncio.gather(*(r.run() for r in runners))
+    return [_nbytes(c.ring[1]) for c in computes]
+
+
+async def _soon(cond, timeout=30.0):
+    for _ in range(int(timeout / 0.01)):
+        if cond():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met")
+
+
+def _handed_over(c, stats, folder):
+    """Every step reported can still be handed over, as it was computed."""
+    for s in stats:
+        dest = folder / f"bundle_{s.step}.safetensors"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        assert c.save_bundle(s.step, dest), s.step
+        t = mx.load(str(dest))
+        assert (digest(t["x_in"]), digest(t["out"])) == (s.in_digest, s.out_digest), s.step
+
+
+def _bundles(*steps):
+    return [f"bundle_{s}.safetensors" for s in sorted(steps)]
+
+
+@pytest.mark.parametrize("held", [0, 1, 2], ids=["first", "middle", "last"])
+async def test_a_stage_whose_steps_go_unacknowledged_holds_its_next_step_back_at_its_limit(
+        tiny_model, tmp_path, held):
+    """A stage kept every step that left its ring before the coordinator acknowledged it, on disk
+    with no limit: with acknowledgements far behind the backlog grew until the disk was full,
+    and the stage was lost. Now it holds its next step back once that step would pass the
+    limit, lets go of nothing, and goes on when they are acknowledged. In any place in the
+    pipeline: the others wait for it."""
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=10)
+    boundaries = [0, 2, 4, 6]
+    ref = await run_local_pipeline(spec, boundaries, tmp_path / "ref")
+    weight = (await _bundle_weights(spec, boundaries, tmp_path / "weigh"))[held]
+    limits = [KeepLimits()] * 3
+    limits[held] = KeepLimits(disk_bytes=3 * weight)
+    acknowledged = [True, True, True]
+    acknowledged[held] = False
+    computes, runners, stats = _keeping_pipeline(spec, boundaries, tmp_path, limits, acknowledged)
+    c, runner = computes[held], runners[held]
+    run = asyncio.gather(*(r.run() for r in runners))
+    try:
+        await _soon(lambda: runner.paused)
+        # Steps 1 and 2 filled the ring, 3 to 5 pushed 1 to 3 out: a sixth would pass the limit.
+        assert _kept(tmp_path / f"keep{held}") == _bundles(1, 2, 3)
+        assert c.kept_bytes() == (3 * weight, 0) and list(c.ring) == [4, 5]
+        assert [s.step for s in stats[held]] == [1, 2, 3, 4, 5]
+        assert {i: len(stats[i]) for i in range(3)} == {0: 5, 1: 5, 2: 5}
+        _handed_over(c, stats[held], tmp_path / "asked")
+        assert runner.paused and not run.done()
+
+        acknowledged[held] = True                       # the coordinator catches up
+        c.settle(5)
+        results = await asyncio.wait_for(run, 60)
+    finally:
+        run.cancel()
+    assert [r.reason for r in results] == ["done"] * 3 and not runner.paused
+    assert [s.step for s in stats[held]] == list(range(1, 11))
+    assert _losses(stats) == pytest.approx(_losses(ref), rel=1e-6)    # no step lost or repeated
+    assert c.kept_bytes() == (0, 0)
+    assert _kept(tmp_path / f"keep{held}") == _bundles(1, 2, 3)        # asked for: they stay
+
+
+async def test_steps_the_disk_will_not_take_are_held_in_memory_only_up_to_its_limit(
+        tiny_model, tmp_path, monkeypatch):
+    """A step the disk would not take was held in memory instead, with no limit either: a disk
+    that kept failing while acknowledgements were behind filled the Mac's memory. That memory
+    has its own limit, and the stage waits as it does for the disk."""
+    from slashcompute.pipeline import stage
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=7)
+    [weight] = await _bundle_weights(spec, [0, 6], tmp_path / "weigh")
+    real = stage._write_bundle
+
+    def write(path, held, step):
+        if path.parent.name == "keep0":
+            raise OSError(5, "Input/output error")
+        real(path, held, step)
+
+    monkeypatch.setattr(stage, "_write_bundle", write)
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path,
+                                             [KeepLimits(memory_bytes=3 * weight)], [False])
+    task = asyncio.ensure_future(runner.run())
+    try:
+        await _soon(lambda: runner.paused)
+        assert c.kept_bytes() == (0, 3 * weight) and _kept(tmp_path / "keep0") == []
+        assert list(c.ring) == [4, 5] and [s.step for s in stats[0]] == [1, 2, 3, 4, 5]
+        _handed_over(c, stats[0], tmp_path / "asked")
+        c.settle(5)
+        result = await asyncio.wait_for(task, 60)
+    finally:
+        task.cancel()
+    assert (result.reason, result.last_step) == ("done", 7)
+    assert c.kept_bytes() == (0, 0)                      # 6 and 7 are in the ring
+
+
+async def test_a_stage_leaves_its_disk_room_for_its_checkpoints(tiny_model, tmp_path, monkeypatch,
+                                                                  caplog):
+    """The steps kept may not take the disk the stage's checkpoints are written to: it holds
+    its next step back rather than leave less than ``free_disk_bytes`` free. A stage whose
+    acknowledgements keep up keeps nothing past its ring, so a nearly full disk never holds it
+    back."""
+    from slashcompute.pipeline import stage
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=6)
+    [weight] = await _bundle_weights(spec, [0, 6], tmp_path / "weigh")
+    reserve = 10**9
+
+    def free(folder):                    # room for two and a half bundles above the reserve
+        used = sum(p.stat().st_size for p in folder.glob("bundle_*")) if folder.is_dir() else 0
+        return reserve + 2.5 * weight - used
+
+    monkeypatch.setattr(stage, "_free_bytes", free)
+    limits = [KeepLimits(free_disk_bytes=reserve)]
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path / "keeping-up", limits, [True])
+    assert (await asyncio.wait_for(runner.run(), 60)).reason == "done"
+    assert "holding step" not in caplog.text and _kept(tmp_path / "keeping-up" / "keep0") == []
+
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path / "behind", limits, [False])
+    task = asyncio.ensure_future(runner.run())
+    try:
+        await _soon(lambda: runner.paused)
+        keep = tmp_path / "behind" / "keep0"
+        assert _kept(keep) == _bundles(1, 2) and list(c.ring) == [3, 4]
+        assert free(keep) - weight < reserve <= free(keep)
+        assert "holding step 5 back" in caplog.text
+        c.settle(4)
+        assert (await asyncio.wait_for(task, 60)).reason == "done"
+    finally:
+        task.cancel()
+
+
+async def test_a_drain_ends_the_wait_and_the_stage_stops_with_every_step_it_kept(
+        tiny_model, tmp_path):
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=10)
+    [weight] = await _bundle_weights(spec, [0, 6], tmp_path / "weigh")
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path,
+                                             [KeepLimits(disk_bytes=3 * weight)], [False])
+    task = asyncio.ensure_future(runner.run())
+    try:
+        await _soon(lambda: runner.paused)
+        runner.drain.set()
+        result = await asyncio.wait_for(task, 30)
+    finally:
+        task.cancel()
+    assert (result.reason, result.last_step) == ("drained", 5) and not runner.paused
+    assert (tmp_path / "stage0" / "step_000005.safetensors").is_file()
+    c.release_ring()                                     # what the agent does when it stops
+    assert _kept(tmp_path / "keep0") == _bundles(1, 2, 3, 4, 5)
+    _handed_over(c, stats[0], tmp_path / "asked")
+
+
+async def test_a_drain_lets_a_later_stage_that_waits_finish_the_step_the_first_one_is_in(
+        tiny_model, tmp_path):
+    """A stage after the first cannot stop by itself: the first one does, at a step boundary,
+    and it is in the middle of the step the waiting stage holds back. A drain ends the wait so
+    the pipeline stops where it stands, every stage on the same checkpoint."""
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=10)
+    boundaries = [0, 2, 4, 6]
+    weight = (await _bundle_weights(spec, boundaries, tmp_path / "weigh"))[1]
+    limits = [KeepLimits(), KeepLimits(disk_bytes=3 * weight), KeepLimits()]
+    computes, runners, stats = _keeping_pipeline(spec, boundaries, tmp_path, limits,
+                                                 [True, False, True])
+    run = asyncio.gather(*(r.run() for r in runners))
+    try:
+        await _soon(lambda: runners[1].paused)
+        runners[0].drain.set()          # the coordinator drains the first stage of a Mac's job
+        runners[1].drain.set()          # when that Mac stops, and the Mac drains its own stage
+        results = await asyncio.wait_for(run, 60)
+    finally:
+        run.cancel()
+    assert [(r.reason, r.last_step) for r in results] == [("drained", 6)] * 3
+    assert all((tmp_path / f"stage{i}" / "step_000006.safetensors").is_file() for i in range(3))
+    assert _kept(tmp_path / "keep1") == _bundles(1, 2, 3, 4)    # one past the limit, to stop
+    computes[1].release_ring()
+    assert _kept(tmp_path / "keep1") == _bundles(1, 2, 3, 4, 5, 6)
+
+
+async def test_cancelling_a_stage_that_holds_a_step_back_stops_it_at_once(tiny_model, tmp_path):
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=10)
+    [weight] = await _bundle_weights(spec, [0, 6], tmp_path / "weigh")
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path,
+                                             [KeepLimits(disk_bytes=3 * weight)], [False])
+    task = asyncio.ensure_future(runner.run())
+    await _soon(lambda: runner.paused)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert not runner.paused
+    c.release_ring()
+    assert _kept(tmp_path / "keep0") == _bundles(1, 2, 3, 4, 5)
+
+
+async def test_a_stage_that_never_reaches_its_limits_runs_and_keeps_as_before(tiny_model, tmp_path):
+    """Limits that are not reached change nothing: the same steps, the same numbers, the same
+    bundles kept, byte for byte. And a stage whose acknowledgements keep up keeps nothing past
+    its ring, so it never waits, whatever its limits."""
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=8)
+    boundaries = [0, 3, 6]
+    weights = await _bundle_weights(spec, boundaries, tmp_path / "weigh")
+    runs = {
+        "unlimited": (None, [False, False]),
+        "roomy": ([KeepLimits(20 * w, 20 * w, 0) for w in weights], [False, False]),
+        "none at all": ([KeepLimits(0, 0, float("inf"))] * 2, [True, True]),
+    }
+    got = {}
+    for name, (limits, acknowledged) in runs.items():
+        computes, runners, stats = _keeping_pipeline(spec, boundaries, tmp_path / name, limits,
+                                                     acknowledged)
+        results = await asyncio.wait_for(asyncio.gather(*(r.run() for r in runners)), 60)
+        assert [r.reason for r in results] == ["done", "done"]
+        got[name] = stats
+        assert [len(stats[i]) for i in range(2)] == [8, 8]
+    assert _losses(got["roomy"]) == _losses(got["unlimited"])
+    assert _losses(got["none at all"]) == pytest.approx(_losses(got["unlimited"]), rel=1e-6)
+    for i in range(2):
+        kept = tmp_path / "unlimited" / f"keep{i}"
+        assert _kept(kept) == _kept(tmp_path / "roomy" / f"keep{i}") == _bundles(*range(1, 7))
+        for name in _kept(kept):
+            assert (kept / name).read_bytes() == (tmp_path / "roomy" / f"keep{i}" / name).read_bytes()
+        assert _kept(tmp_path / "none at all" / f"keep{i}") == []
+
+
+def _bundle_weight(hidden, kv_width, layers, place, rows=2, seq=512, rank=8, act=2):
+    """What a step of a stage of ``layers`` layers keeps, at the default spec unless told
+    otherwise: the input and output of its first microbatch (hidden states of ``act`` bytes a
+    value; token ids and per-token losses of 4 bytes a position), its rank-``rank`` float32
+    adapters on q_proj and v_proj, and on the last stage the targets and mask."""
+    positions = rows * seq
+    hidden_states = positions * hidden * act
+    adapters = layers * rank * 4 * ((hidden + hidden) + (hidden + kv_width))
+    x_in = positions * 4 if place in ("first", "only") else hidden_states
+    out = positions * 4 if place in ("last", "only") else hidden_states
+    labels = 2 * positions * 4 if place in ("last", "only") else 0
+    return x_in + out + adapters + labels
+
+
+async def test_the_default_limits_hold_minutes_of_steps_of_every_catalog_model(tiny_model, tmp_path):
+    """What a step weighs, measured on the tiny model in every place in a pipeline, and scaled to
+    the catalog's models at the default spec. Their heaviest stage (a 32B model's middle one)
+    keeps 53 MB a step, and a step of it takes tens of seconds on any Mac: the defaults hold 80
+    of those on disk and 10 in memory, many minutes of acknowledgements falling behind (a 0.5B
+    model's middle stage keeps 5.7 MB a step, 759 of them). A coordinator that keeps up holds
+    none past the ring."""
+    from slashcompute.common.config import EngineConfig
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path))          # rows of 31 positions
+    tiny = dict(hidden=64, kv_width=32, rows=spec.microbatch_size, seq=31, rank=spec.lora_rank,
+                act=4)
+    assert await _bundle_weights(spec, [0, 2, 4, 6], tmp_path / "three") == [
+        _bundle_weight(layers=2, place=place, **tiny) for place in ("first", "middle", "last")]
+    assert await _bundle_weights(spec, [0, 6], tmp_path / "one") == [
+        _bundle_weight(layers=6, place="only", **tiny)]
+
+    catalog = {"0.5B": (896, 128, 24), "7B": (3584, 512, 28), "14B": (5120, 1024, 48),
+               "32B": (5120, 1024, 64)}             # Qwen2.5: hidden size, k/v width, layers
+    heaviest = {name: max(_bundle_weight(hidden, kv, layers - 2, "middle"),
+                          _bundle_weight(hidden, kv, layers, "only"))
+                for name, (hidden, kv, layers) in catalog.items()}
+    assert heaviest["32B"] == max(heaviest.values()) == pytest.approx(53.5e6, rel=1e-3)
+    cfg = EngineConfig()
+    assert cfg.verify_keep_disk_bytes // heaviest["32B"] == 80
+    assert cfg.verify_keep_memory_bytes // heaviest["32B"] == 10
+    assert cfg.verify_keep_disk_bytes // heaviest["0.5B"] == 759
+
+
+async def test_a_stage_without_a_ring_waits_only_for_the_steps_it_has_kept(
+        tiny_model, tmp_path, monkeypatch):
+    """With no ring (verify_ring_size 0) a step goes to disk before its report is even sent, so
+    its own acknowledgement cannot be waited for, only those of the steps kept already: a disk
+    with less free than the stage leaves would otherwise hold it back for good."""
+    from slashcompute.pipeline import stage
+    from slashcompute.pipeline.stage import KeepLimits
+
+    spec = _spec(tiny_model, _even_dataset(tmp_path), steps=4)
+    monkeypatch.setattr(stage, "_free_bytes", lambda folder: 0)       # a full disk
+    limits = [KeepLimits(free_disk_bytes=1)]
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path / "keeping-up", limits, [True],
+                                             ring_size=0)
+    assert (await asyncio.wait_for(runner.run(), 60)).reason == "done"
+    assert _kept(tmp_path / "keeping-up" / "keep0") == []
+
+    acknowledged = [False]
+    [c], [runner], stats = _keeping_pipeline(spec, [0, 6], tmp_path / "behind", limits,
+                                             acknowledged, ring_size=0)
+    task = asyncio.ensure_future(runner.run())
+    try:
+        await _soon(lambda: runner.paused)
+        assert _kept(tmp_path / "behind" / "keep0") == _bundles(1) and len(stats[0]) == 1
+        c.settle(1)
+        await _soon(lambda: len(stats[0]) == 2 and runner.paused)
+        assert _kept(tmp_path / "behind" / "keep0") == _bundles(2)
+        acknowledged[0] = True
+        c.settle(2)
+        assert (await asyncio.wait_for(task, 60)).reason == "done"
+    finally:
+        task.cancel()
+    assert _kept(tmp_path / "behind" / "keep0") == []
